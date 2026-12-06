@@ -1,283 +1,206 @@
 # PlexHub Backend — Architecture
 
-> **À jour au : 2026-11-15 (HEAD `8fe3e52`, release `v1.16.0`, branche `develop`).** Document recalé sur le code à HEAD (`/refresh-context`) et l'audit clean-room [`docs/audit/cleanroom-2026-11-14/`](../audit/cleanroom-2026-11-14/README.md) + ses 6 lots de remédiation (`01bc900`..`de9ff56` + `8fe3e52`).
->
-> **Synthèse de l'architecture courante (`v1.16.0`, `APP_VERSION = "1.16.0"`, `app/main.py:40`) :**
-> - **Auth FAIL-CLOSED** sur toute l'API JSON + vérification au démarrage `assert_api_routes_authenticated(app)` (`app/main.py:634`, `app/api/route_audit.py`), scopes granulaires (`scrape`/`scrape.admin`, `media.read`/`media.write`), CSRF `AdminCsrfMiddleware`, limiteur de corps ASGI pur `ScrapeBodyLimitMiddleware`.
-> - **Migrations 001→033** (`app/db/migrations.py:29-68`) sur **22 tables ORM** (`app/models/database.py`), incluant `scrape_cache` (M029), `api_keys.scopes` (M030), `metadata_edits` (M031), champs de scrape (M032) et **FTS5 trigram `media_fts` + `media_fts_map`** avec triggers $O(1)$ (M033).
-> - **Inventaire modules** : `app/main.py` (640 LOC, tâches de démarrage extraites dans `app/services/startup_tasks.py`), **25 modules** dans `app/api/` (11 routers `_MOUNT_GUARDED_ROUTERS` + 10 `_SELF_OR_ROUTE_GUARDED_ROUTERS`, `main.py:582-613`), **49 modules** dans `app/services/`, **7 workers** dans `app/workers/`, **18 utilitaires** dans `app/utils/`.
-> - **Packaging & CI** : `pyproject.toml` (`requires-python = ">=3.12"`, `--cov-fail-under=73`, `ruff`, `mypy`), CI alignée sur **Python 3.12** (`.github/workflows/tests.yml`), Docker multi-arch QEMU `linux/amd64,linux/arm64` (`.github/workflows/docker.yml`).
+> Régénéré le **2026-12-06** contre le code à HEAD `717c0ad` (`develop`, `APP_VERSION = "1.17.7"` `app/main.py:42`, migration courante **035**) par `/refresh-context` (A0). Chaque fait porte une ancre `fichier:ligne` ; ce qui n'a pas pu être vérifié est marqué « à confirmer ». Les flux détaillés vivent dans [`flux-cles.md`](flux-cles.md) (§5.1–§5.19), la dette suivie dans [`../context/etat-reel.md`](../context/etat-reel.md). Base de référence antérieure : audit clean-room [`../audit/cleanroom-2026-11-14/`](../audit/cleanroom-2026-11-14/README.md), recoupé ici au code (écarts : Jellyfin, meta locale, routage bibliothèques, migrations 034/035 postérieurs à l'audit).
 
 ## 1. Vue d'ensemble
 
-Backend **FastAPI async** qui miroite des bibliothèques **Xtream-IPTV** (VOD, séries, chaînes Live, EPG), enrichit les métadonnées via **TMDB** (scraping v2 : scoring ScraperMatcher + tie-break résumé + cache persistant), valide les flux, génère une **bibliothèque unifiée compatible Plex + Jellyfin** (NFO + arborescence + `.strm`/images, dédupliquée par `unification_id`), expose une **API IA** (recommandations vectorielles sqlite-vec + recherche sémantique NL + assistant RAG + blurb FR + explications), une **génération LLM** (Ollama/gemma4 : présentations, chat, traduction de sous-titres) et un **appairage TV** device-flow. Les films de catégorie « adulte » sont tagués (+18/XXX). Client : app Android `PlexHubTV`.
+Backend **FastAPI async** du stack PlexHub (client : app Android `PlexHubTV`). Sources de catalogue : **Xtream-IPTV** (VOD, séries, Live, EPG), **Plex** (plex.tv + PMS) et **Jellyfin** (NOUVEAU, `develop`). Fonctions : enrichissement TMDB + OMDb, validation de flux, génération de bibliothèque Plex/Jellyfin (NFO + `.strm`), téléchargement physique vers des bibliothèques Films/Séries/Anime, WebDAV virtuel, passerelle de scraping, API d'édition de métadonnées, API meta locale multi-scrapers (opt-in), IA vectorielle, LLM Ollama, appairage TV.
 
-Cible de déploiement : **Docker/Linux**. L'élection master-worker repose sur `fcntl.flock` (POSIX) : `import fcntl` est fait **dans le lifespan** (`app/main.py:198`) → `uvicorn app.main:app` **ne peut pas démarrer sous Windows natif** (`ModuleNotFoundError` à l'ASGI startup), même si le module s'importe proprement (l'import est différé) — ce qui permet aux tests + à la sonde ASGI de tourner sous Windows (`docs/audit/cleanroom-2026-07-11/00-benchmark.md`). Image `python:3.12-slim` (`Dockerfile:1`) ; CI sur Python 3.13 (`.github/workflows/tests.yml`).
+Déploiement **Docker/Linux** : `import fcntl` (`app/main.py:204`) + `fcntl.flock` (`:220`) dans le lifespan → `uvicorn` ne démarre pas sous Windows natif (les tests, eux, tournent). Image `python:3.12-slim` (`Dockerfile:1`), non-root (`Dockerfile:65`).
 
 ```mermaid
 flowchart TB
-    Android[PlexHubTV Android] -->|HTTP /api + X-API-Key| API
-    Plex[Plex Media Server] -->|scan NFO/strm| FS[(PLEX_LIBRARY_DIR)]
-    subgraph Backend [FastAPI app]
-        API[api/ routers] --> SVC[services/]
-        SCHED[APScheduler\nmaster seul] --> W[workers/]
+    Android[PlexHubTV] -->|/api + X-API-Key| API
+    TMM[plexhubTMM] -->|/api/scrape/v1, /api/metadata/v1| API
+    Admin[Opérateur] -->|/admin Basic Auth| API
+    Rclone[rclone] -->|/dav Basic Auth| API
+    subgraph Backend [FastAPI]
+        API[api/] --> SVC[services/]
+        SCHED[APScheduler master] --> W[workers/]
         W --> SVC
-        SVC --> DB[(SQLite WAL\nplexhub.db)]
-        W --> DB
-        W --> GEN[plex_generator/] --> FS
+        SVC --> DB[(plexhub.db WAL)]
+        SVC --> META[(meta_local.db)]
+        W --> GEN[plex_generator/] --> FS[(PLEX_LIBRARY_DIR)]
+        W --> DL[(DOWNLOAD_DIR Movies/Series/Anime)]
     end
-    SVC -->|httpx| XT[Xtream player_api.php]
-    SVC -->|httpx| TMDB[TMDB API v3]
-    SVC -->|httpx| OLL[Ollama API\ngemma4 LLM]
-    SVC --> EMB[fastembed ONNX\nMiniLM-L12 384d]
-    DB -. vec0 .- VEC[sqlite-vec]
-    API -->|/metrics non-auth| PROM[Prometheus]
+    SVC --> XT[Xtream] & TMDB[TMDB] & OMDB[OMDb] & PLEX[plex.tv / PMS] & JF[Jellyfin] & OLL[Ollama]
+    SVC --> PROV[TVDB / fanart / TVmaze / Jikan / AniList / IMDb datasets]
 ```
 
 ## 2. Graphe de modules
 
 ```mermaid
 flowchart LR
-    main[main.py\nlifespan + scheduler] --> api
-    main --> db
-    main --> plexgen[plex_generator]
+    main[main.py lifespan+scheduler] --> api & db & workers
     api --> services
-    api --> db
+    api --> models
     workers --> services
-    workers --> db
-    workers --> plexgen
-    services --> db
-    services --> utils
+    workers --> plexgen[plex_generator]
+    services --> db & utils & models
+    services --> dav
     plexgen --> services
     db --> models
-    api --> models
-    config -.lu par tous.- main
+    config -.-> main
 ```
 
-- **`api/`** (router → service → db), **12 routers** : `health`, `accounts`, `categories`, `live`, `media` (+ endpoints `/unified` dédupliqués), `stream`, `sync`, `plex`, `tv_auth`, `ai` (**13 endpoints** : recos vectorielles + recherche sémantique + assistant RAG + blurb + sous-titres + LLM Ollama), `admin` (UI HTML/HTMX, hors `/api`), **`api_keys`** (gestion des clés par-utilisateur, `/api/admin/keys`, master-only). `deps.py` = 4 gardes d'auth (`verify_backend_secret`/`verify_api_key`/`verify_master_key`/`verify_admin_basic_auth`).
-- **`services/`** : `xtream_service`, `tmdb_service`, **`scrape_cache_service`**, `media_service`, **`aggregation_service`** (dédup partagée), `category_service` (+ `update_media_adult_flags`), `stream_service`, `nfo_import_service` (arbre plat), `embedding_service`, `recommendation_service` (+ `semantic_search`/`generate_blurb`), **`ollama_service`** (LLM), **`subtitle_service`** (parse/traduit SRT+VTT), **`api_key_service`** (mint/`resolve`/revoke/expiry, digest SHA-256).
-- **`workers/`** : `sync_worker` (1390 LOC), `enrichment_worker` (340 LOC), `health_check_worker` (558 LOC), `embedding_worker` (146 LOC).
-- **`plex_generator/`** : `source` (`DatabaseSource` agrégée multi-comptes), `generator`, `storage`, `nfo_builder`, `naming`, `mapping`, `models`.
-- **`db/`** : `database.py`, `migrations.py`. **`models/`** : `database.py`, `schemas.py`. **`utils/`**, **`scripts/`**, **`templates/admin/`**, **`cli.py`**, **`config.py`**.
+| Package | Modules | Rôle | Ancres |
+|---|---|---|---|
+| `app/main.py` | 1 (749 LOC) | app, lifespan, élection master, scheduler, middlewares, montage des routers | `:156`, `:204-220`, `:277-494`, `:644-673`, `:688-749` |
+| `app/config.py` | 1 (726 LOC) | `Settings` maison (`os.getenv` + dotenv) | `:6-8`, `:64` |
+| `app/api/` | 27 | routers + gardes (`deps.py`), audit d'auth au boot (`route_audit.py`), CSRF (`csrf.py`), limite de corps (`body_limit.py`) | §5 ci-dessous |
+| `app/services/` | 60 | logique métier (familles listées dans `CLAUDE.md` §2) | — |
+| `app/workers/` | 7 | sync, enrichissement (+ backfill OMDb), validation, embeddings, téléchargement, lot de scraping | `sync_worker.py:1217,1851`, `download_worker.py:204` |
+| `app/db/` | 4 | engines, migrations, `BEGIN IMMEDIATE`, maintenance | `database.py:20-47`, `migrations.py:20` |
+| `app/models/` | 4 | ORM (25 entités) + schémas Pydantic | `database.py`, `schemas.py`, `scrape_schemas.py`, `metadata_schemas.py` |
+| `app/utils/` | 18 | retry DB, rate-limit, SSRF, métriques, unification, normalisation | — |
+| `app/plex_generator/` | 7 | `DatabaseSource` → `PlexLibraryGenerator` → `LocalStorage` | `source.py:38`, `generator.py:177`, `storage.py:43` |
+| `app/dav/` | 5 | WebDAV lecture seule (no-op si `DAV_ENABLED=false`) | `vfs.py:150` |
+| `app/scripts/` | 7 | backup/restore, maintenance one-shot | `backup_db`, `restore_db`, `validate_id_consistency`… |
+| `app/cli.py` | 1 | Typer : `recompute-unification` (`:106`), `generate` (`:140`) | — |
 
-Règle d'architecture : la logique métier vit dans `services/`/`workers/` ; les routers (`api/`) ne font que valider (Pydantic v2) et déléguer. Accès DB via `async_session_factory` / dépendance `get_db` (`db/database.py:63-71`). ⚠️ La règle n'est que **partiellement** respectée : `live`/`accounts`/`categories`/`stream` portent encore de la logique métier + SQL brut dans les handlers, l'orchestration Plex-gen est **triplée** (`main.py`/`plex.py`/`cli.py`), `sync.py:74` importe un symbole privé de `app.main`, et `sync_worker.py`/`ai.py`/`nfo_import_service.py` sont des god-files (CR-A01/A02/A03, cf. §10).
+Écarts vs l'ancienne version de ce document : `api/` 25 → 27 (`meta`, `admin_jellyfin_downloads`), `services/` 49 → 60 (4 Jellyfin, 6 meta, `unified_download_catalog_service`, …), ORM 22 → 25 entités, CLI 1 → 2 commandes.
 
 ## 3. Stack & versions réelles
 
 ### Runtime — `requirements.txt`
-> ⚠️ **Bornes liées (outage corrigé `a8a0ce7`)** : `fastapi` et `prometheus-fastapi-instrumentator` sont **épinglés ensemble** (`<0.116` / `<8`). FastAPI 0.116+ émet des objets de route internes `_IncludedRouter` que le route-name walker de l'instrumentator 8.x ne sait pas traiter (`route.path` AttributeError → **tous les `/api/*` renvoient 500**). Un rebuild non borné avait résolu vers 0.137.1 + 8.0.0 et mis toute l'API à terre. **Ne pas délier ces deux bornes.**
-
-| Paquet | Contrainte | Rôle |
+| Paquet | Contrainte | Note |
 |---|---|---|
-| fastapi | **≥0.115,<0.116** (épinglé) | framework web async |
-| uvicorn[standard] | ≥0.27 | serveur ASGI |
-| sqlalchemy[asyncio] | ≥2.0 | ORM async |
-| aiosqlite | ≥0.20 | driver SQLite async |
-| httpx | ≥0.27 | client HTTP (Xtream, TMDB, validation, **Ollama** — pas de SDK dédié) |
-| pydantic | ≥2.6 | validation v2 |
-| pydantic-settings | ≥2.1 | **déclarée mais JAMAIS utilisée** (`config.py:21` = classe maison `os.getenv`, 0 import `pydantic_settings` — CR-C07) |
-| apscheduler | ≥3.10 | planificateur (master) |
-| rapidfuzz | ≥3.6 | matching de titres TMDB |
-| python-dotenv | — | chargement `.env` |
-| typer | ≥0.9.0 | CLI |
-| prometheus-fastapi-instrumentator | **≥7.0,<8** (épinglé) | métriques HTTP (voir note ci-dessus) |
-| prometheus-client | ≥0.20 | métriques métier |
-| jinja2 | ≥3.1 | templates admin |
-| python-multipart | ≥0.0.9 | forms (admin/upload NFO) |
-| **fastembed** | ≥0.7,<1.0 | embeddings (ONNX) |
-| onnxruntime | ≥1.20,<2.0 | runtime ONNX |
-| **sqlite-vec** | ≥0.1,<0.2 | recherche vectorielle (`vec0`) |
-| numpy | ≥1.26,<3.0 | calcul cosinus/centroïde |
-| psutil | ≥6.0,<7.0 | RSS dans `/embed/status` |
-| cryptography | ≥42,<46 | Fernet (tv-auth) |
+| fastapi | **≥0.115,<0.116** (`:6`) | épinglé **avec** l'instrumentator (FastAPI 0.116+ casse le route-walker → tous les `/api/*` en 500, outage `a8a0ce7`) |
+| prometheus-fastapi-instrumentator | **≥7.0,<8** (`:16`) | idem, ne pas délier |
+| uvicorn[standard] | ≥0.27 | |
+| sqlalchemy[asyncio] / aiosqlite | ≥2.0 / ≥0.20 | |
+| httpx | ≥0.27 | unique client HTTP (Xtream, TMDB, OMDb, Plex, Jellyfin, Ollama, proxys meta) |
+| pydantic | ≥2.6 | `pydantic-settings` n'est plus dans les dépendances |
+| apscheduler | ≥3.10 | |
+| rapidfuzz | ≥3.6 | |
+| python-dotenv | ≥1.0.0,<2.0.0 | |
+| typer | ≥0.9.0 | |
+| prometheus-client | ≥0.20 | |
+| jinja2 / python-multipart | ≥3.1 / ≥0.0.9 | |
+| fastembed / onnxruntime | ≥0.7,<1.0 / ≥1.20,<2.0 | |
+| sqlite-vec | ≥0.1,<0.2 | |
+| numpy / psutil / cryptography | ≥1.26,<3.0 / ≥6.0,<7.0 / ≥42,<46 | |
+| **yt-dlp** | ≥2024.1 (`:31`) | trailers (absent de l'ancienne liste) |
+| pillow | ≥10.3,<13 (`:36`) | score poster |
 
-> **Pack IA & LLM Ollama : zéro dépendance pip ajoutée.** `services/ollama_service.py` + `subtitle_service.py` parlent à l'API Ollama via `httpx` (env `OLLAMA_URL` défaut `http://khoj-ollama:11434`, `OLLAMA_MODEL` défaut `gemma4:e4b`, `config.py:67-68`) ; search/assistant/blurb réutilisent fastembed + sqlite-vec déjà présents.
+### Tests & lint — `requirements-dev.txt` + `pyproject.toml`
+pytest≥7.0, pytest-asyncio≥0.23 (`asyncio_mode = auto`, `pyproject.toml:9`), pytest-cov≥5.0,<6.0 (`--cov-fail-under=73` `:35`, branches `:38` ; le commentaire `:26` dit encore 70), respx≥0.21, ruff≥0.6,<0.9 (`line-length=100`, py312, select E/F/W/I, `:54-81`), mypy≥1.10,<2.0.
 
-### Tests — `requirements-dev.txt`
-`pytest≥7.0`, `pytest-asyncio≥0.23` (mode `auto`, `pyproject.toml`), `respx≥0.21`. **Aucun outillage de qualité** : ni linter/formateur (ruff/black/isort — CR-C06), ni type-checker (mypy), ni couverture (`pytest-cov`/`coverage` — CR-T09). `pyproject.toml` ne contient que `[tool.pytest.ini_options]`. CI = `pytest -v` seul, déclenchée uniquement sur `main` (pas `develop` — CR-T10).
-
-### Runtimes
-- CI : Python **3.13** (`tests.yml`, étape setup-python), un seul test base64 « flaky » désélectionné (`tests.yml:29-33` — en réalité un vrai bug masqué, cf. §10 CR-T01).
-- Docker : **`python:3.12-slim`** (`Dockerfile:1`), `uvicorn app.main:app` sur `APP_PORT` (défaut 8000).
-- `docker-compose.yml` : limite mémoire **2 G** (`docker-compose.yml:39`), healthcheck `/api/health`, rotation logs json-file. Scaffold **cloudflared** commenté/inerte (`docker-compose.yml`/`.env.example`).
+### CI & runtimes
+- `.github/workflows/tests.yml` : `main` + `develop` (`:5,7`) ; lint Python 3.12 (`:20`) avec `ruff check .` (`:34`) et `mypy app || true` (`:38`, **non bloquant**) ; tests en matrice **3.12 / 3.13** (`:50`).
+- `.github/workflows/docker.yml` : GHCR, `linux/amd64,linux/arm64` (`:54`).
+- `docker-compose.yml` : `env_file` (`:40`), mémoire 2G (`:76`).
 
 ## 4. Schéma SQLite & migrations
 
-`init_db()` (`db/database.py:74-95`) : enregistre le listener sqlite-vec (`register_sqlite_vec_listener`, charge l'extension **sur chaque connexion** et journalise l'état dans `_VEC_LOADED`, `database.py:31-60`), applique les PRAGMA (`journal_mode=WAL`, `synchronous=NORMAL`, `cache_size=-64000`, `temp_store=MEMORY`, **`busy_timeout=60000`** (60 s), `mmap_size=256MB`, `database.py:86-91`), `Base.metadata.create_all` (`:92`), puis `run_migrations()` (`:95`). En complément, chaque connexion **du pool** porte `connect_args={"check_same_thread": False, "timeout": 60}` (`database.py:15`) — le `busy_timeout` PRAGMA ne couvrait que la connexion d'init, d'où des `database is locked` sur les workers pendant que la validation de flux tenait le writer WAL. Coût `init_db` à froid mesuré ≈ **74 ms** (schéma + 14 migrations + sqlite-vec) ; **sqlite-vec chargé = true** (`00-benchmark.md`).
+`init_db()` (`app/db/database.py:147`) : listener sqlite-vec, PRAGMA `journal_mode=WAL` (`:162`), `busy_timeout=60000` (`:166`), `create_all`, puis `run_migrations()` (`app/db/migrations.py:20`). Engine requête `pool_size=20`, `max_overflow=30`, `pool_timeout=10`, `connect_args timeout=60` (`database.py:20-26`) ; `worker_engine` dédié `pool_size=2` (`:37-43`) pour que les workers ne prennent pas les slots de l'API.
 
-### Entités SQLAlchemy (`app/models/database.py` — 11 entités ORM)
-| Entité (table) | PK | Notes |
-|---|---|---|
-| `Media` (`media`) | `(rating_key, server_id, filter, sort_order)` | catalogue VOD/séries/épisodes ; `dto_hash`/`content_hash` (incrémental), `is_broken`/`stream_error_count`/`last_stream_check` (validation), `is_in_allowed_categories`, `cast`, **`is_adult`** (+ index `ix_media_adult`, M013), **13 colonnes métadonnées NFO** (`original_title`/`tagline`/`premiered`/`status`/`studio`/`country`/`tvdb_id`/`wikidata_id`/`imdb_rating`/`imdb_votes`/`tmdb_rating`/`tmdb_votes`/`cast_json` + index `ix_media_tvdb`, M014, peuplées par `nfo_import_service`) |
-| `XtreamAccount` (`xtream_accounts`) | `id` (MD5[:8]) | comptes ; `category_filter_mode` (`all`/`whitelist`/`blacklist`) ; ⚠️ `password` stocké **en clair** (`database.py:136`, CR-S03) |
-| `XtreamCategory` (`xtream_categories`) | `id` autoinc | catégories `vod`/`series`/`live` ; unique `(account_id,category_id,category_type)` |
-| `LiveChannel` (`live_channels`) | `(stream_id, server_id)` | chaînes Live IPTV ; catchup `tv_archive` ; `is_adult` |
-| `EpgEntry` (`epg_entries`) | `id` autoinc | EPG (epoch ms) ; unique `(server_id,stream_id,start_time)` |
-| `TvAuthSession` (`tv_auth_sessions`) | `id` (uuid4 hex) | appairage TV ; `device_code`/`user_code` uniques ; `payload_encrypted` (Fernet) |
-| `AiSubtitleCache` (`ai_subtitle_cache`) | `cache_key` (SHA-256) | sous-titres traduits en cache (M011) |
-| `AiMediaBlurb` (`ai_media_blurb`) | `(tmdb_id, media_type, lang)` | synopsis FR + mood tags générés (M012) |
-| `EnrichmentQueue` (`enrichment_queue`) | `id` autoinc | file d'enrichissement TMDB ; `existing_tmdb_id`/`existing_imdb_id`/**`existing_summary`** (plot Xtream pour le tie-break) |
-| `TmdbScrapeCache` (`tmdb_scrape_cache`) | `cache_key` (`media_type\|titre_norm\|year`) | cache de scrape **persistant** (M010 ; TTL 30 j match / 3 j négatif) |
-| **`ApiKey`** (`api_keys`) | `id` | clés par-utilisateur : `key_hash` (SHA-256, jamais le plaintext), `revoked`/`expires_at`. **Créée par `Base.metadata.create_all`, PAS par une migration numérotée** |
+### Entités ORM (`app/models/database.py`, 25)
+`Media` `:14` · `XtreamAccount` `:162` · `XtreamCategory` `:195` · `LiveChannel` `:213` · `EpgEntry` `:258` · `TvAuthSession` `:286` · `AiSubtitleCache` `:318` · `AiMediaBlurb` `:337` · `EnrichmentQueue` `:357` · `TmdbScrapeCache` `:382` · `OmdbScrapeCache` `:406` · `ApiKey` `:428` · `MediaGroup` `:465` · `MediaGroupMember` `:497` · `DownloadBatch` `:521` · `DownloadJob` `:545` · `PlexServer` `:599` · `PlexMediaItem` `:632` · `PlexSyncStatus` `:702` · **`JellyfinServer` `:727`** (mot de passe + jeton `EncryptedString`) · **`JellyfinMediaItem` `:751`** (PK `(server_id, rating_key)`) · **`JellyfinSyncStatus` `:806`** · `ScrapeReview` `:820` · `ScrapeCacheEntry` `:858` · `MetadataEdit` `:885`.
 
-> Deux tables **hors ORM** créées en SQL brut par la migration 008 : `ai_tmdb_cache` (PK `tmdb_id` : `overview`/`genres`/`embedded_at`) et `ai_embeddings` (**table virtuelle `vec0`** `embedding FLOAT[384]`, dépend de sqlite-vec).
+Hors ORM (SQL brut) : `ai_tmdb_cache` + `ai_embeddings` (`vec0 FLOAT[384]`, migration 008), `media_fts` (FTS5 trigram) + `media_fts_map` (migration 033).
 
-### Chaîne de migrations (`app/db/migrations.py:11-38`)
-Ordre d'**exécution** (≠ ordre de définition dans le fichier — M008 est défini tout en bas, ~200 lignes après M014, CR-C10) :
-1. **001** `xtream_categories` (table + 2 index).
-2. **002** `xtream_accounts.category_filter_mode` (ADD COLUMN défaut `all`).
-3. **003** `media.is_in_allowed_categories` (+ index `ix_media_category_visible`).
-4. **004** `enrichment_queue.existing_tmdb_id` + `existing_imdb_id`.
-5. **005** `media."cast"`.
-6. **006** `live_channels` + `epg_entries` (tables + index).
-7. **007** index composé `ix_media_stream_validation` (perf pipeline).
-8. **008** (exécutée sur une **connexion dédiée**, `migrations.py:28-29`) `ai_embeddings` (vec0 `FLOAT[384]`) + `ai_tmdb_cache` + index — **dépend du chargement sqlite-vec**.
-9. **009** `tv_auth_sessions` (table + 2 unique index + 2 index).
-10. **010** `enrichment_queue.existing_summary` (ADD COLUMN, transaction isolée) + `tmdb_scrape_cache` (table + index `fetched_at`).
-11. **011** `ai_subtitle_cache` (table + 2 index).
-12. **012** `ai_media_blurb` (PK `(tmdb_id, media_type, lang)` + 2 index).
-13. **013** `media.is_adult` (ADD COLUMN défaut 0 + index `ix_media_adult`).
-14. **014** `media` **+13 colonnes métadonnées NFO** tinyMM (`original_title`/`tagline`/`premiered`/`status`/`studio`/`country`/`tvdb_id`/`wikidata_id`/`imdb_rating`/`imdb_votes`/`tmdb_rating`/`tmdb_votes`/`cast_json`) + index `ix_media_tvdb`, chaque `ADD COLUMN` en transaction isolée.
+### Chaîne de migrations (`app/db/migrations.py:29-70`, 001→035)
+Toutes idempotentes (`CREATE … IF NOT EXISTS`, `ADD COLUMN` gardé par `_column_exists` `:75`). 008 tourne sur une **connexion dédiée** (`:40-41`) et dépend de sqlite-vec.
 
-**Migration courante = 014.** Toutes idempotentes (`IF NOT EXISTS` / `ADD COLUMN` gardé par try/except). Nouvelle migration à ajouter **en fin** de `run_migrations()`.
-
-> ⚠️ **Deux sources de vérité pour le schéma `media`** (CR-C05/CR-P02) : `Base.metadata.create_all` construit d'abord les colonnes **et les index** déclarés dans l'ORM ; les migrations 013/014 refont ensuite `ADD COLUMN` sur les mêmes colonnes → sur une DB fraîche chaque `ADD COLUMN` lève `duplicate column name` (avalé par le try/except, mais **log WARNING bruyant à chaque boot**). Surtout, `create_all` **n'ajoute les index d'une table déjà existante que si elle est créée à neuf** : les migrations ne (re)créent que 4 index `media` (`ix_media_category_visible`, `ix_media_stream_validation`, `ix_media_adult`, `ix_media_tvdb`) — **une DB mise à niveau perd silencieusement** les autres index ORM (`ix_media_type_added`, `ix_media_type_rating`, `ix_media_title_sort`, `ix_media_unification`, `ix_media_grandparent`, …), d'où full-scans + filesorts sur les requêtes de liste/tri en prod.
-
-## 5. Surface API
-
-| Router | Préfixe monté | Auth | Endpoints clés |
+| N° | Objet | N° | Objet |
 |---|---|---|---|
-| `health` | `/api/health` | **public** | `GET /health` → renvoie la **version live** (`request.app.version` = `APP_VERSION="1.1.5"`, `health.py:33`) + comptes catalogue |
-| `accounts` | `/api/accounts` | **`verify_backend_secret`** | `GET`/`POST` `""`, `PUT`/`DELETE` `/{id}` (cascade 6 tables), `POST /{id}/test` |
-| `categories` | `/api/accounts/{id}/categories` | **`verify_backend_secret`** | `GET`, `PUT`, `POST /refresh` (⚠️ renvoie `vod_count`/`series_count` snake_case, CR-C02) |
-| `live` | `/api/live` | **`verify_backend_secret`** | `/channels`, `/channels/{id}`, `/channels/{id}/stream`, `/channels/{id}/epg`, `/epg` |
-| `media` | `/api/media` | **`verify_backend_secret`** | `/movies`, `/movies/stats`, `/shows`, `/episodes`, **`/movies/unified`, `/shows/unified`, `/episodes/unified`** (dédup `unification_id`) + `?unification_id=` (`get_unified_group`), `GET`/`PATCH` `/{rating_key}`, `POST /{rating_key}/rescrape` |
-| `stream` | `/api/stream/{rating_key}` | **`verify_backend_secret`** | résolution URL de flux |
-| `sync` | `/api/sync` | **`verify_backend_secret`** | `POST /xtream`, `/xtream/all`, `/enrichment`, `/validate-streams`, `/full-pipeline` (202) ; `DELETE /cancel/{task}` ; `GET /status/{job}`, `/jobs` |
-| `plex` | `/api/plex` | **`verify_backend_secret`** | `POST /generate` — ⚠️ `outputDir` client → `Path()` → `LocalStorage` **sans confinement** (écriture FS arbitraire post-auth, CR-S01) |
-| `tv_auth` | `/api/tv-auth` | **public sauf `/approve`** | `POST /start` (201), `POST /approve` (backend secret), `GET /status` (param `device_code` snake_case, `tv_auth.py:298` ⚠️), `POST /complete` |
-| `ai` | `/api/ai` (auto-préfixé) | **`verify_api_key` (router entier, `ai.py:52-56`)** | **Recos** : `POST /rank`, `POST /rank-multi` (+`explain=true`) ; **Recherche** : `POST /search` NL ; **RAG** : `POST /assistant` ; **Blurb** : `POST /blurb`, `GET /blurb/{tmdb_id}` ; **Sous-titres** : `POST /subtitles/translate` ; **LLM** : `POST /describe`, `POST /chat` (+ SSE), `GET /llm/status` ; **Embeddings** : `POST /embed/rebuild` (202), `GET /embed/jobs/{id}`, `GET /embed/status` |
-| `admin` | `/admin` (pas de `/api`) | **Basic Auth** (`verify_admin_basic_auth`) | UI HTML/HTMX (movies, stats, import NFO, rescrape, gestion de clés) |
-| `api_keys` | `/api/admin/keys` (auto-préfixé) | **`verify_master_key` (secret maître SEUL)** | `GET`/`POST` (mint, plaintext renvoyé **une seule fois**), `POST /{id}/revoke` |
-| `/docs` + `/openapi.json` | — | **Basic Auth** | ré-exposés derrière `verify_admin_basic_auth` (`main.py:423-430`) ; défauts `docs_url`/`openapi_url`=`None` |
-| instrumentator | `/metrics` | **public ⚠️** | métriques Prometheus, **aucune garde** (`metrics.py:46-51`, CR-S02) |
+| 001 | `xtream_categories` | 019 | `plex_server` / `plex_media_item` / `plex_sync_status` |
+| 002 | `xtream_accounts.category_filter_mode` | 020 | `media.file_size` |
+| 003 | `media.is_in_allowed_categories` | 021 | `plex_media_item.genres` |
+| 004 | `enrichment_queue.existing_*_id` | 022 | `omdb_scrape_cache` |
+| 005 | `media."cast"` | 023 | `ANALYZE` one-shot |
+| 006 | `live_channels` + `epg_entries` | 024 | `media.youtube_trailer` (`:1145`) |
+| 007 | index validation de flux | 025 | `xtream_accounts.outage_*` (`:1178`) |
+| 008 | `ai_embeddings` (vec0) + `ai_tmdb_cache` | 026 | `media.match_locked/match_source` (`:1227`) |
+| 009 | `tv_auth_sessions` | 027 | `scrape_review` (`:1271`) |
+| 010 | `existing_summary` + `tmdb_scrape_cache` | 028 | dédoublonnage `epg_entries` + `uix_epg_dedup` (`:1327`) |
+| 011 | `ai_subtitle_cache` | 029 | `scrape_cache` (`:1413`) |
+| 012 | `ai_media_blurb` | 030 | `api_keys.scopes` (`:1452`) |
+| 013 | `media.is_adult` | 031 | `metadata_edits` (`:1492`) |
+| 014 | 13 colonnes NFO `media` | 032 | 12 colonnes scrape `media` (`:1550`) |
+| 015 | index `media` manquants | 033 | FTS5 `media_fts` + `media_fts_map` + triggers (`:1592`) |
+| 016 | chiffrement mot de passe Xtream | **034** | index de rétention `ix_scrape_cache_v1_fetched_at`, `ix_metadata_edits_at_ms` (`:1710`) |
+| 017 | `media_group` / `media_group_member` | **035** | `jellyfin_server` / `jellyfin_media_item` / `jellyfin_sync_status` + 4 index, échec **non avalé** (`:1726`) |
+| 018 | `download_job` / `download_batch` | | |
 
-**Auth — FAIL-CLOSED sur toute l'API JSON** (`api/deps.py`, confirmé empiriquement : requête sans clé → **401** en ~0,5 ms, avant handler/DB, `00-benchmark.md`) :
-- **`verify_backend_secret`** (`deps.py:59-68`) garde `accounts`/`categories`/`live`/`media`/`stream`/`sync`/`plex` via `_guard=[Depends(...)]` (`main.py:399-405`). Accepte le **secret maître `AI_API_KEY`** (compare temps-constant `secrets.compare_digest`, `deps.py:42-46`) **OU** toute clé par-utilisateur active de `api_keys` (`api_key_service.resolve`, `deps.py:49-56`) → **401** sinon.
-- **`verify_api_key`** (`deps.py:71-85`) garde tout `/api/ai` (dépendance module, `ai.py:55`) : **même auth** + **1 garde 503 sqlite-vec** (`AI vector storage unavailable` si l'extension n'est pas chargée). ⚠️ Cette garde 503 s'applique à **tous** les endpoints `/api/ai`, y compris LLM pur (`/describe`/`/chat`/`/llm/status`/`/subtitles`) qui n'utilisent pourtant pas vec0.
-- **`verify_master_key`** (`deps.py:88-102`) garde `api_keys` (`/api/admin/keys`) : **secret maître seul** (une clé par-utilisateur ne peut pas en créer/révoquer) ; 503 si `AI_API_KEY` vide.
-- **`verify_admin_basic_auth`** (`deps.py:108-140`) garde `/admin` + `/docs` + `/openapi.json` : HTTP Basic (`ADMIN_USERNAME`/`ADMIN_PASSWORD`, comparés temps-constant), **503 si `ADMIN_PASSWORD` vide** (défaut → admin/docs verrouillés).
+### Base annexe `meta_local.db`
+`DATA_DIR/meta_local.db` (`app/services/meta_local_db.py:40-44`), `sqlite3` synchrone appelé en `asyncio.to_thread`, schéma créé par `ensure_schema` (`:77`) : `imdb_titles`, `imdb_episodes`, `imdb_akas`, `tmdb_exports`, `meta_source_status`, `tmdb_details`, `anime_entries`, `tvmaze_shows`, `meta_provider_cache` (`:84-193`). **Hors** chaîne de migrations et **hors** `scripts/backup_db.py` (reconstructible par resync).
 
-> **Changement de fond** : l'ancienne assertion « seuls `/api/ai` + `/api/tv-auth/approve` authentifiés ; catalogue/sync/plex OUVERTS » est **CADUC**. Reste **public** : `health`, `tv_auth` start/status/complete, et **`/metrics`** (dette CR-S02).
+## 5. Surface API & auth
 
-**Motifs 503 IA** (contractuels) : **1 garde router** (`deps.py:76-80`, sqlite-vec) + **1 motif endpoint** « AI model unavailable » (fastembed KO → `EmbeddingUnavailableError`, sur `/rank`/`/rank-multi`/`/search`/`/assistant`, `ai.py:351,450,550,651` à confirmer) + **1 motif LLM distinct** `_ollama_503` (`ai.py:855`, « LLM unavailable — Ollama unreachable or model not loaded »). `/subtitles/translate` ajoute **422** (format) / **413** (taille). ⚠️ L'ancien 503 « AI service not configured » (`AI_API_KEY` vide) a **disparu** : un secret vide donne désormais **401** (fail-closed) via `_authenticate`.
+| Montage | Routers | Garde |
+|---|---|---|
+| `_MOUNT_GUARDED_ROUTERS` (`main.py:688-702`, 13) | `accounts`, `categories`, `live`, `media`, **`meta`**, `stream`, `sync`, `plex` sous `/api` | `verify_backend_secret` |
+| idem | `admin`, `admin_downloads`, **`admin_jellyfin_downloads`**, `admin_plex_downloads`, `admin_unified_downloads` (sans préfixe) | `verify_admin_basic_auth` |
+| `_SELF_OR_ROUTE_GUARDED_ROUTERS` (`main.py:707-719`, 11) | `health`, `tv_auth`, `ai`, `api_keys`, **`meta.admin_router`**, `downloads`, `plex_downloads`, `enrichment`, `scrape_v1`, `metadata_v1`, `dav` | garde module-level ou par route |
+| `/docs`, `/openapi.json` | — | `verify_admin_basic_auth` |
+| `/metrics` | instrumentator (`main.py:749`) | `verify_metrics_basic_auth` (`deps.py:350`) |
 
-**Conventions API** : schémas Pydantic v2 avec alias camelCase (`alias_generator=to_camel`, `populate_by_name=True`) ; réponses `response_model_by_alias=True` ; le router `/api/ai` est exemplaire (chaque endpoint typé + taxonomie 503 cohérente). ⚠️ `sync.py` (7/8 endpoints), `media.py:353` (`rescrape`), `categories.py` renvoient encore des **dicts bruts non typés** (absents de l'OpenAPI, CR-C02/C03).
+- **Fail-closed** : `X-API-Key` comparé en temps constant au maître (`deps.py:58-62`) ou à une clé `api_keys` (`_resolve_principal` `:85`) ; `Principal` (`:66`) sur `request.state.principal`.
+- **Scopes** : `scrape`/`scrape.admin` valables sous `/api/scrape/v1/`, `media.read`/`media.write` sous `/api/metadata/v1/` (`route_audit.py:88-93`) ; une clé à scopes est refusée (403) ailleurs ; `meta.admin_router` exige le maître (`meta.py:256-264`, 401 pour une clé à scopes, commit `098cec6`).
+- **Allow-list publique** (`route_audit.py:115`) : `GET /api/health`, `tv-auth` start/status/complete + page `GET /api/tv-auth/approve`. `assert_api_routes_authenticated` refuse le boot sinon (`main.py:743`).
+- **503 IA** : sqlite-vec absent (`deps.py:157-161`), « AI model unavailable » (`ai.py:385,484,583,687`), LLM `_ollama_503` (`ai.py:887`).
+- **`/api/meta`** : 503 si `META_LOCAL_ENABLED=false` (`meta.py:48`), 429 limiteur (`:55`), 409 sync déjà en cours (`:267`).
+- **`GET /api/media/episodes`** exige `server_id` (400 sinon, `api/media.py:247`) : un `parent_rating_key` n'est unique que par compte.
+- **Limite de corps** `ScrapeBodyLimitMiddleware` (`main.py:664`) : 256 Kio sous `/api/metadata/v1`, 4 Mio par défaut pour les mutations `/api`.
 
-## 6. Flux services / workers
+## 6. Flux (résumé — détail dans `flux-cles.md`)
 
-> 📐 **Diagrammes de séquence** : `docs/architecture/SEQUENCE-DIAGRAMS.md` (boot/élection, sync, enrichissement, validation, génération Plex, IA rank/rebuild, LLM Ollama, appairage TV). La présente §6 en est la description textuelle.
-
-### 6.1 Sync (`workers/sync_worker.py`, 1390 LOC)
-`run_all_accounts()` → `sync_account(id)` (lock async par compte, `sync_worker.py:34-41`). Séquence : refresh catégories → VOD (incrémental `dto_hash`, fetch détails parallèle sém. 25, batches 100 + savepoints) → séries → épisodes (séries changées seulement) → Live → EPG → **recalcul visibilité catégories** → **recalcul tags adultes** (`update_media_adult_flags`, `sync_worker.py:1290`) → `last_synced_at`. `server_id = f"xtream_{account_id}"` (`utils/server_id.py`). Métrique `plexhub_sync_duration_seconds`. ⚠️ `sync_account` est une **god-function ~446 lignes** (`:920-1366`, CR-A03).
-
-**Cleanup différentiel** : `differential_cleanup*` couvre movie/show/live — **jamais `type="episode"`** (CR-F01 : épisodes orphelins jamais supprimés, seulement `is_in_allowed_categories=False`). **Éviction par `page_offset`** (`upsert_media_batch` `:557-576`) : `page_offset` n'est pas dans l'identité `(rating_key, server_id, filter, sort_order)` → un reorder de catégorie côté provider peut **supprimer une ligne inchangée toujours listée**, qui reperd son enrichment (`tmdb_id`/`unification_id`) au ré-INSERT (CR-F02). Épisodes d'une série dont le DTO-hash n'a pas changé **jamais re-synchronisés** (CR-F11).
-
-**Tagging adulte (+18/XXX)** : `update_media_adult_flags` (`category_service.py:410`) reset tous les films à `is_adult=False`, puis flag `is_adult=True` les films (`type='movie'` uniquement) dont la catégorie VOD matche `_is_adult_category_name` ou `category_id ∈ config.ADULT_CATEGORY_IDS`, et force `content_rating=ADULT_CONTENT_RATING` (défaut `"XXX"`, écrit en DB → NFO `<mpaa>`). Le préfixe `[XXX] ` (`schemas.apply_adult_prefix`) est appliqué à la **sérialisation API** ET à la **bibliothèque générée** (dossiers/`.strm`/`<title>` NFO), **jamais persisté**. Idempotent et rétroactif.
-
-### 6.2 Enrichissement — scraping TMDB v2 (`workers/enrichment_worker.py`, 340 LOC)
-2 phases (movies puis séries), concurrence 8, `MAX_ATTEMPTS=3`. Titres nettoyés par `clean_title` (préfixes langue/pays, séparateurs scène, année, tags qualité, brackets). Résolution par item :
-1. **Cache de scrape persistant d'abord** (`scrape_cache_service`, clé `media_type|titre_norm|year`) → 0 appel TMDB cross-comptes + survit au redémarrage (TTL match 30 j / négatif 3 j).
-2. Sur miss : fallback `_search_with_fallback` (défaut → sans année → `language=en-US` → `/search/multi`, stop au 1ᵉʳ auto-match).
-3. **Scoring ScraperMatcher** (`tmdb_service._best_match`) : `titleScore = max(sim(titre), sim(original_title))` (rapidfuzz `max(ratio, token_set_ratio)`), `confidence = 0.7·title + 0.3·year`. **Auto-match** si `confidence ≥ 0.85` ET `titleScore ≥ 0.90` ET marge ≥ 0.05 vs 2ᵉ.
-4. **Tie-break par résumé Xtream** (marge < 0.05) : `_summary_sim` (token_set_ratio) entre `existing_summary` et l'overview candidat, seuils `SUMMARY_MIN_SIM=0.30` / `SUMMARY_TIEBREAK_MARGIN=0.10`.
-5. Match → `get_*_details` (1 appel `append_to_response=credits,external_ids`) ; écrit en DB + scrape cache + métrique `plexhub_tmdb_match_total{media_type,result}`.
-
-Borné par `ENRICHMENT_DAILY_LIMIT` (défaut **50000**, `config.py:43`). ⚠️ **Budget mal compté** (CR-F03) : `api_used` compte des items *logiques* (≤5 appels/item) mais **pas** les 4 retries HTTP de `_request` → volume TMDB réel jusqu'à ~4× ; « daily » est un abus de langage (reset à chaque `run()`, donc par-run). Métrique `plexhub_enrichment_queue_size`.
-
-### 6.3 Validation de flux (`workers/health_check_worker.py`, 558 LOC)
-`run_pipeline_validation()` (pipeline, cible non-checkés/stale, **sans `LIMIT`** — CR-P05) + `run()` (cron `hour=2`, échantillon aléatoire `ORDER BY random()` — CR-P06). Méthode : HEAD → Range GET `bytes=0-8191` → Content-Type + magic bytes (`_looks_like_video`). Échecs **définitifs** (404/403/error-CT/empty/magic-fail) marquent cassé immédiatement, sinon seuil `STREAM_BROKEN_THRESHOLD` (défaut 3). Client httpx singleton. Gauge `plexhub_streams_alive_ratio`. Les deux writers sont sérialisés par `_VALIDATION_LOCK` (`:215`). ⚠️ **Circuit breaker évalué une seule fois à exactement 50 checks** (`:459-462`, ≥90 % d'échecs) → aveugle aux comptes <50 flux et aux pannes tardives ; un `403` transitoire peut masquer du contenu jusqu'à ~24 h (recovery au prochain `STREAM_VALIDATION_RECHECK_HOURS`, CR-F08).
-
-### 6.4 Génération bibliothèque unifiée Plex + Jellyfin (`plex_generator/` + `app/main.py:77`)
-**Dédup partagée par `unification_id`** via `aggregation_service` (mêmes fonctions pures que l'API REST §6.5bis). `DatabaseSource(account_ids=None)` **streame** depuis la DB (`yield_per=1000`, `source.py:96,147`) mais **collecte tout en mémoire** (`rows = [...]`) puis regroupe par `group_key` → chaque groupe = 1 `PlexMovie`/`PlexSeries` portant N `versions`. `PlexLibraryGenerator.generate()` (`generator.py:192`) → `SyncReport` (created/updated/deleted/unchanged/pruned/errors/duration) ; `_resolve_movie_names` (`generator.py:70`)/`_resolve_series_names` (`:116`) désambiguïsent les groupes qui collisionnent sur `(titre, année)` via un token d'id réel (`[tt…]`/`[tmdb…]`/`[<titre>]`, jamais `[imdb]`/`[tmdb]`/`[title_]`) et appliquent le tag `[XXX] ` aux films `is_adult` (**après** `parse_title_year_and_suffix`). `LocalStorage` écrit **1 dossier + 1 `movie.nfo`/`tvshow.nfo` + 1 poster/fanart** par titre, **1 `.strm` par version** nommé ` - Label` (films **et** épisodes, convention Plex + Jellyfin, plus de tag `{edition-}` — helpers morts `naming.py:7,24`, CR-C08) ; images via `_image_pool` ThreadPoolExecutor 8 threads (`storage.py`, offloadées), écritures atomiques (tempfile + `fsync` + `os.replace`). Épisodes agrégés par `(saison, épisode)` (`aggregate_series`, match `(server_id, grandparent_rating_key)`). Suppression **folder-aware** (`prune_orphan_dirs`). `MappingStore` (`.plex_mapping.json`, sauvegarde crash-safe `mapping.py:59-77`). **Un seul arbre plat dédupliqué** (plus de `output/{account_id}`). Déclenchable : auto au boot/pipeline master, `POST /api/plex/generate` (`accountId` optionnel), `python -m app.cli generate`.
-
-> ⚠️ **Deux dettes majeures sur ce chemin** : (a) **CR-C01** — `.strm`/`.nfo` writes fsync + `mapping.save()` + `prune_orphan_dirs` (rglob/rmtree) s'exécutent **directement sur la boucle d'événements** du master (seules les images sont offloadées) → **starvation du loop** au boot et à chaque pipeline. (b) **CR-S01** — `output_dir` client non confiné (écriture FS arbitraire, exfiltration des creds Xtream dans les `.strm`, cf. §5/§10).
-
-### 6.5 Recommandations IA vectorielles (`api/ai.py` + `services/`)
-Pipeline `/rank` : résolution refs (imdb→tmdb via `find_by_imdb_id`, movie/tv seulement, ignore défensivement épisode/saison/personne) → `load_cached_vectors` → `hydrate_misses` (cap **20**, timeout 10 s/tâche, fetch TMDB + embed + INSERT cache + DELETE/INSERT vec0) → `cosine_rank` (dot product L2). `/rank-multi` : centroïde pondéré (1.0,0.9,… min 0.1) puis ranking. **Explications « why recommended »** (`explain=true`) : `_explain_items` génère via gemma4 une phrase FR pour les 5 premiers (best-effort, **jamais de 503**). `embedding_service` : fastembed `paraphrase-multilingual-MiniLM-L12-v2` (384 dim), singleton lazy chargé en `asyncio.to_thread` (cold start ~30 s), `EmbeddingUnavailableError` → 503. Rebuild : `enqueue_rebuild()` → background, scan `embedded_at IS NULL`, curseur `tmdb_id`, `PAGE_SIZE=50`, **jamais au boot** (`embedding_worker.py`). KNN vec0 = `MATCH … AND k=` (index natif), pas de full-scan.
-
-### 6.5bis Agrégation unifiée API REST (`services/aggregation_service.py`, `media_service.py`, `api/media.py`)
-Mêmes fonctions pures que la génération Plex. Endpoints `GET /api/media/{movies,shows}/unified` + `/episodes/unified?unification_id=…` : `media_service.get_unified_list`/`get_unified_episodes` agrègent → 1 `UnifiedMediaResponse`/`UnifiedEpisodeResponse` par titre/créneau avec `versions[]`. Titre du groupe nettoyé via `canonical_title_year` ; qualifieur conservé sur le label de chaque version. Convergence d'identité `_converge` (Passe A : fusion par `imdb_id`/`tmdb_id` partagé ; Passe B : absorption de la jumelle `title_…` de même titre+année) folde les 3 clés d'un même film (`imdb://`/`tmdb://`/`title_…`) côté lecture, sans toucher `calculate_unification_id`.
-
-> ⚠️ **CR-P01 (P0) — falaise de perf sur le chemin de navigation principal** : `get_unified_list` (`media_service.py:143-147`) exécute `select(Media)` **sans `LIMIT`/`OFFSET` SQL**, matérialise **tout** le catalogue autorisé, lance `aggregate_movies` + `_converge` (Python, O(n)) **sur la boucle d'événements**, trie, puis **paginé après coup** (`groups[offset:offset+limit]`). Sur 10⁴+ lignes = stalls loop de plusieurs centaines de ms→secondes **par requête**, mémoire O(catalogue) par appel concurrent, `limit/offset` n'apportent **aucun** gain, aucun cache. La branche `?unification_id=` (`get_unified_group`, `:149-179`, index `ix_media_unification`) est en revanche efficace — mais **sous-reporte les versions** pour les groupes convergés (elle ne relit que les lignes portant littéralement l'id représentatif, `_converge` ne folde rien, CR-F05).
-
-### 6.6 Appairage TV (`api/tv_auth.py`, `utils/payload_crypto.py`)
-Device-flow RFC 8628-like : `start` (201, `deviceCode`=`token_urlsafe(32)` + `userCode`) → `approve` (backend secret, payload Fernet chiffré) → `status` (poll, payload **livré une seule fois**) → `complete` (one-shot, scrub). TTL `TV_AUTH_TTL_SECONDS` (défaut 900 s, `config.py:36`). Clé Fernet : `TV_AUTH_ENCRYPTION_KEY` explicite, sinon **dérivée de `AI_API_KEY`** (SHA-256, réutilisation de clé — CR-S04), sinon 503. ⚠️ `GET /status` attend `device_code` **snake_case** (`tv_auth.py:298`) alors que `start`/`complete` utilisent `deviceCode` camelCase (CR-F06). ⚠️ Livraison **non atomique** : deux polls concurrents peuvent délivrer le payload deux fois (pas de compare-and-set, CR-F07).
-
-### 6.7 Génération LLM Ollama/gemma4 (`api/ai.py` + `services/ollama_service.py`)
-Router `/api/ai` (donc **authentifié + soumis à la garde 503 sqlite-vec**) → `ollama_service` (httpx async, `AsyncClient` éphémère par appel, timeouts génération 120 s / status 5 s) :
-- `POST /describe` : prompt FR/EN expert recommandations → `generate()` (`/api/generate`) → `{recommendation, model}`.
-- `POST /chat` : `stream=False` → `chat()` → `{reply, model}` ; `stream=True` → `StreamingResponse` **SSE** via `stream_generate()`, terminé par `data: [DONE]` (ou `[ERROR]` sur exception, flux déjà ouvert — pas de 503 propre).
-- `GET /llm/status` : `is_healthy()` → `GET /api/tags` (vérifie que `OLLAMA_MODEL` est installé) → `{healthy, model, ollamaUrl, detail}`.
-- 503 distinct : `_ollama_503` (`ai.py:855`). Dépendance réseau : `OLLAMA_URL` défaut `http://khoj-ollama:11434` (**injoignable en dev local hors compose**).
-
-### 6.8 Pack IA « feature pack » — recherche / assistant / blurb / sous-titres (`api/ai.py`, `recommendation_service.py`, `subtitle_service.py`)
-Tous sur `/api/ai` (**authentifié + garde 503 sqlite-vec**) :
-- **`POST /search`** (NL) : reformulation best-effort via gemma4 (Ollama KO → requête brute, **pas de 503**) → `embed_query` (KO → 503) → `semantic_search` (KNN `vec0 MATCH … AND k=`, filtre `media_type` **post-KNN** car vec0 n'a pas de colonne type, over-fetch `min(limit*4,200)`, `cosine = 1 - dist²/2`) → `{results[], queryUsed, model}`.
-- **`POST /assistant`** (RAG) : `embed_query` → `semantic_search_with_overview` (top-`limit` 1-10) → prompt FR « réponds UNIQUEMENT avec les titres du catalogue » + `ollama_service.chat()` (échec → `_ollama_503`) → `{reply, sources[], model}`.
-- **`POST /blurb`** + **`GET /blurb/{tmdb_id}`** : synopsis FR + 3-6 mood tags via `generate_blurb` (gemma4, parse JSON robuste + fallback). Cache `ai_media_blurb` (M012) ; `force=true` bypasse ; miss sans source → 422 ; échec Ollama → `_ollama_503` ; GET inexistant → 404.
-- **`POST /subtitles/translate`** : SRT/VTT → `targetLang` via `subtitle_service.translate_subtitles` (parse → chunks `SUBTITLE_CHUNK_CUES` traduits en parallèle `SUBTITLE_CONCURRENCY` → re-sérialise ; sentinelle ` ⏎ ` ; fallback texte d'origine si mismatch). Cache `ai_subtitle_cache` (M011). Erreurs : 422 (format), 413 (`SUBTITLE_MAX_BYTES` 2 Mo / `SUBTITLE_MAX_CUES` 3000), `_ollama_503`. Cleanup cron quotidien.
+| Flux | Entrée → sortie | Ancres |
+|---|---|---|
+| Sync Xtream (§5.1) | `run_all_accounts` → `sync_account` → `media`/`live_channels` (+ EPG opt-in `epg_sync_service`) | `sync_worker.py:1851,1217`, `epg_sync_service.py:583,632` |
+| Enrichissement (§5.2) | `enrichment_worker.run` → TMDB + 1 OMDb/média, cap `ENRICHMENT_DAILY_LIMIT`/`OMDB_DAILY_LIMIT` | `enrichment_worker.py:629` |
+| Validation (§5.3) | `run_pipeline_validation` / `run` (cron 2 h) → `is_broken` | `health_check_worker.py:641,340` |
+| Dédup (§5.4) | `aggregate_movies` partagé API + générateur ; snapshot `unified_group_service.rebuild_all` | `aggregation_service.py:300`, `unified_group_service.py:142` |
+| Génération Plex (§5.4) | `DatabaseSource` → `PlexLibraryGenerator` → `LocalStorage` | `source.py:38`, `generator.py:177` |
+| IA `/rank` (§5.5) | refs → `load_cached_vectors` → `hydrate_misses` (cap 20) → `cosine_rank` | `recommendation_service.py:33,173,568` |
+| Appairage TV (§5.6) | start → approve → status (one-shot) → complete | `api/tv_auth.py` |
+| Téléchargement Plex (§5.9) | `enqueue_plex_selection` → `download_worker` → `resolve_job_urls` (fallback 403) | `plex_download_service.py:401,460` |
+| Écran unifié (§5.10) | Xtream + Plex + Jellyfin, filtres avant plafond | `unified_download_catalog_service.py:98` |
+| **Jellyfin (§5.17)** | `run_full_sync` (claim atomique, ré-auth sérialisée, mark-and-sweep) → `jellyfin_media_item` ; download via `resolve_job_urls` | `jellyfin_sync_service.py:970,712,427,835`, `jellyfin_download_service.py:187,407` |
+| **Meta locale (§5.18)** | datasets IMDb/TMDB/anime/TVmaze → `meta_local.db` ; lectures + proxys cachés | `meta_sync_service.py:583`, `meta_lookup_service.py:423`, `meta_proxy_service.py:48-83` |
+| **Routage bibliothèques (§5.19)** | anime par jeton entier ; une bibliothèque par série ; `Movies/`/`Series/`/`Anime/` confinés | `download_service.py:183-187,197,237,281,362` |
 
 ## 7. Ordonnancement (master seul)
-`lifespan` (`main.py:195-367`) : `init_db()` → auto-provision Xtream si env (`_auto_provision_xtream_account`, `:122`) → **élection master** via `fcntl.flock(LOCK_EX|LOCK_NB)` sur `DATA_DIR/server_start.lock` (`import fcntl` `:198`, flock `:226-228`). Le master démarre un `AsyncIOScheduler` :
-- `sync_enrich_generate` : sync → enrichissement → validation → génération Plex, `interval=SYNC_INTERVAL_HOURS` (6 h), `max_instances=1`, `coalesce=True`, `misfire_grace_time=300` (`main.py:249-274`).
-- `health_check` : cron `hour=2` (`main.py:275-283`).
-- `epg_cleanup` : cron `hour=3` → `_cleanup_stale_epg` (`main.py:180-192`, `:284-292`).
-- `epg_sync` *(ajouté après cette cartographie — Lot 10-D, 2026-10-02)* : interval `EPG_SYNC_INTERVAL_HOURS`, **opt-in** (`EPG_SYNC_ENABLED=false` par défaut → job non enregistré), master seul → `epg_sync_service.run_epg_sync_job` (XMLTV → `epg_entries`, migration 028). Voir `flux-cles.md` §5.1 et l'ADR 0006.
-- `subtitle_cache_cleanup` : cron `hour=3` → `subtitle_service.cleanup_cache` (`main.py:294-307`).
-- `db_backup` : cron `hour=BACKUP_HOUR` (défaut 4) si `BACKUP_ENABLED` ; `sqlite3.backup` en `asyncio.to_thread` (`main.py:309-324`).
+Pipeline `sync_enrich_generate` (sync → enrichissement → validation → génération → rebuild snapshot), sérialisé avec le run initial par `_PIPELINE_LOCK` (`main.py:123`, CR-F04 résolu).
 
-Plus un **run initial non bloquant** (`initial_sync_then_enrich`, `main.py:328-338`) via `create_background_task`. Les esclaves restent passifs. Shutdown : annule les tâches de fond, libère le flock, ferme clients httpx + pool d'images.
+| Job | Ligne | Déclencheur |
+|---|---|---|
+| `sync_enrich_generate` | `:277` | intervalle `SYNC_INTERVAL_HOURS` |
+| `health_check` | `:286` | cron 2 h |
+| `epg_cleanup` | `:295` | cron 3 h |
+| `subtitle_cache_cleanup` | `:310` | cron |
+| `trailer_cache_purge` | `:330` | cron |
+| `retention_cleanup` | `:343` | cron 3 h 30 |
+| `db_backup` | `:360` | si `BACKUP_ENABLED` |
+| `epg_sync` | `:377` | si `EPG_SYNC_ENABLED` |
+| `plex_catalogue_sync` | `:415` | si `PLEX_ACCOUNT_TOKEN` et intervalle > 0 |
+| **`jellyfin_catalogue_sync`** | `:433` | si `JELLYFIN_SYNC_INTERVAL_HOURS > 0` (défaut 0) |
+| **`meta_local_sync`** | `:456` | si `META_LOCAL_ENABLED` et intervalle > 0 |
+| **`meta_anime_sync`** | `:475` | idem, `META_ANIME_SYNC_INTERVAL_HOURS` |
+| **`meta_tvmaze_sync`** | `:494` | idem, `META_TVMAZE_SYNC_INTERVAL_HOURS` |
 
-> ⚠️ **CR-F04** : le run initial (hors scheduler) et le job d'intervalle **ne partagent aucune exclusion mutuelle** (`max_instances=1` ne sérialise que l'intervalle). Sur un 1ᵉʳ boot lent (> 6 h), les deux tournent en concurrence : sync (lock par compte) et validation (`_VALIDATION_LOCK`) sont protégés, mais **enrichissement et génération Plex ne le sont pas** → double budget TMDB + course sur l'arbre généré / `.plex_mapping.json`. `POST /api/plex/generate` peut aussi tourner en concurrence avec le pipeline.
+Tâches de fond au boot : `download_worker` (`:527`), reap Plex (`:543-550`), init Jellyfin (`:552-561`), run initial (`:564-582`). Shutdown : fermeture des clients xtream/tmdb/health-check/dav/poster/ollama/notification (`:609-619`) — **pas** de `jellyfin_api_service` (à confirmer : client singleton `jellyfin_api_service.py:402`).
 
 ## 8. Intégrations externes
-- **Xtream** (`services/xtream_service.py`) : `player_api.php` (auth, catégories, VOD/séries/Live, infos détaillées). httpx async, UA media-player configurable (`XTREAM_USER_AGENT`, `config.py:87`).
-- **TMDB** (`services/tmdb_service.py`) : API v3, `search`/`movie|tv/{id}`/`find`/`/search/multi` ; retry 4 tentatives backoff (1/2/4 s) + gestion 429 `Retry-After` ; langue `TMDB_LANGUAGE` (défaut `fr-FR`, fallback `en-US`).
-- **Ollama** (`services/ollama_service.py`) : API LLM locale (`OLLAMA_URL`), `/api/generate`, `/api/chat`, `/api/tags` ; modèle `OLLAMA_MODEL` (défaut `gemma4:e4b`). httpx async, **aucun SDK**.
-- **Plex / Jellyfin** : aucune API appelée — intégration **par système de fichiers** (NFO + `.strm` + arbo scannés par le serveur média).
-- **fastembed/ONNX** : téléchargement des poids au cold start (cache `AI_EMBED_CACHE_DIR`).
-
-> ⚠️ **SSRF post-auth** (CR-S08) : `base_url`/`port` d'un compte et les `image_url` (téléchargement d'images `follow_redirects=True`) sont fournis par l'appelant → requêtes serveur vers des hôtes internes / metadata possibles.
+Xtream (`player_api.php`, XMLTV) · TMDB v3 · OMDb (budget partagé worker + proxy meta) · plex.tv + PMS · **Jellyfin** (`X-Emby-Token`, `follow_redirects=False`, `jellyfin_api_service.py:199` ; jeton `api_key=` en query string pour les URLs de téléchargement, jamais persisté) · Ollama · YouTube via yt-dlp · **datasets IMDb + exports TMDB** (`meta_sync_service.py:33-37`) · **TVDB / fanart.tv / TVmaze / Jikan / AniList** (`meta_proxy_service.py`, `meta_v2_v3_sync_service.py`) · fastembed (poids ONNX au cold start, ~30 s). Le consolidateur meta utilise `follow_redirects=True` sur des hôtes fixes (`meta_consolidator_service.py:79`).
 
 ## 9. Observabilité
-- **Logs** : logger `plexhub` (DEBUG fichier rotatif `SafeRotatingFileHandler` 10 Mo×5 / INFO console), `request_id` injecté par `RequestIdMiddleware` + `RequestIdLogFilter` (header `X-Request-ID`). ⚠️ Le `X-Request-ID` client est réinjecté sans borne/charset (CR-S09). Tiers en WARNING+.
-- **Métriques** (`utils/metrics.py`, **5 métriques métier** + instrumentator, exposées `/metrics`) : `plexhub_sync_duration_seconds` (Histogram, account_id/result), `plexhub_tmdb_requests_total` (Counter, kind/result), **`plexhub_tmdb_match_total`** (Counter, `media_type`×`result=matched|nomatch|ambiguous`), `plexhub_streams_alive_ratio` (Gauge, account_id), `plexhub_enrichment_queue_size` (Gauge, status) + métriques HTTP par requête (instrumentator). **Aucune métrique LLM/pack IA dédiée.** ⚠️ `/metrics` **non authentifié** sur le tunnel public, expose `account_id` + inventaire d'endpoints (CR-S02).
-- **Health** : `GET /api/health` renvoie la **version live** (`request.app.version`, `health.py:33`) + comptes catalogue ; `GET /api/ai/embed/status` (compteurs IA, RSS, état modèle + sqlite-vec) ; `GET /api/ai/llm/status` (santé Ollama).
+- Logs : logger `plexhub`, `SafeRotatingFileHandler` (`main.py:50,79`), `request_id` (`utils/request_context.py:12,18`), `httpx` en WARNING (`main.py:112`).
+- Métriques (`utils/metrics.py:53-356`, `setup_instrumentator` `:364`) : sync, TMDB/OMDb, validation, outage, enrichissement, unification, pipeline, master, téléchargements, DAV, Plex sync, passerelle de scraping, édition de métadonnées, Ollama. **Aucune métrique Jellyfin ni meta locale.**
+- Santé : `GET /api/health` (version live), `/api/ai/embed/status`, `/api/ai/llm/status`, `/admin` (jobs, audit).
 
 ## 10. Dette technique
-> Re-cartographiée **2026-07-11**, HEAD `742cd5d` (code `1879f83`). IDs `CR-*` = audit clean-room **`docs/audit/cleanroom-2026-07-11/`** (photo indépendante à ce HEAD : **56 findings — 1 P0, 17 P1, 26 P2, 12 debt**). P0/P1 recoupés au code cette session.
+Le registre suivi (IDs `CR-*`/`AUDIT-*`, statut de la remédiation clean-room 2026-11-14) est dans [`../context/etat-reel.md`](../context/etat-reel.md). Constats ouverts relevés à HEAD `717c0ad` sur le delta Jellyfin/meta (non audités par un clean-room) :
 
-### Résolu depuis l'ancienne version de ce document (ne plus présenter comme dette)
-- **Auth catalogue/sync/plex « OUVERTE » → CADUC.** L'API JSON est **fail-closed** (`_guard` sur 7 routers, `main.py:399-405` ; 401 sans clé confirmé empiriquement). L'ancien P0 auth-bypass n'existe plus.
-- **Version `/api/health` codée en dur → RÉSOLU.** Renvoie `request.app.version` (`health.py:33`) = `APP_VERSION="1.1.5"` ⇆ OpenAPI cohérents.
-- **CI « rouge »/build vert factice → RÉSOLU.** Suite **verte** : 484 passed / 1 deselected (`00-benchmark.md`).
-
-### Dette actuelle (par sévérité)
-1. **CR-P01 (P0)** — `/movies\|shows/unified` chargent **tout** le catalogue en mémoire et agrègent **sur la boucle d'événements**, `limit/offset` appliqués après coup, sans cache (`media_service.py:143-147`). Endpoints de navigation principaux de l'app → stalls loop de plusieurs secondes + mémoire O(catalogue) par requête à l'échelle réelle.
-2. **CR-S01 (P1)** — écriture FS arbitraire / path-traversal **post-auth** via `outputDir` client sur `POST /api/plex/generate` (`plex.py:39-56` → `storage.py`, aucun confinement). Toute clé par-utilisateur active peut écrire n'importe où et **exfiltrer les creds Xtream** (embarqués dans les `.strm`). Fix : ignorer/confiner `outputDir`, exiger `verify_master_key`.
-3. **CR-F02 (P1)** — éviction par `page_offset` dans `upsert_media_batch` (`sync_worker.py:557-576`) supprime des lignes **inchangées toujours listées** sur reorder provider → titres disparus ≤6 h + **perte d'enrichment** au ré-INSERT.
-4. **CR-T02 (P1, borderline P0)** — la garde fail-closed de toute l'API JSON a **zéro test de rejet** (`grep verify_backend_secret tests/` = 0) → un drop de `dependencies=_guard` **passe vert**. Fix le moins cher/plus fort levier.
-5. **CR-T01 (P1)** — le test base64 « flaky » désélectionné masque un **vrai bug déterministe** : `_try_base64_decode` (`api/live.py`) mange des titres EPG courants (`News/Test/Info/Kids` → charabia — rejette les contrôles ASCII mais pas `U+FFFD`). Reproduit cette session.
-6. **CR-F04 (P1)** — run boot vs job d'intervalle **sans exclusion mutuelle** (`main.py:328-338` vs `:249-274`) → double budget TMDB + course génération Plex sur boot lent (cf. §7).
-7. **CR-P02 (P1)** — la plupart des index ORM `media` ne sont créés que par `create_all` sur table **fraîche** ; les migrations n'en garantissent que 4 → **DBs mises à niveau sans les index hot** de liste/tri (`models/database.py:104-125` vs `migrations.py`). Fix : une migration `CREATE INDEX IF NOT EXISTS` pour **tous** les index ORM.
-8. **CR-F03 (P1)** — `ENRICHMENT_DAILY_LIMIT` compte des items logiques, **pas** les retries `_request` (≤4×), reset à chaque run → dépense TMDB réelle jusqu'à 2-4× sous rate-limit.
-9. **CR-F01 (P1)** — épisodes **jamais** nettoyés en différentiel (`differential_cleanup*` = movie/show/live seulement) → orphelins illimités.
-10. **CR-C01 (P1)** — `generate()` fait les writes fsync `.strm`/`.nfo` + `mapping.save()` + rglob/rmtree **directement sur la boucle** (seules les images offloadées, `generator.py:192`) → starvation du loop au boot/pipeline.
-11. **Contrats P1/P2** — CR-F05 (`/unified?unification_id=` sous-reporte les jumelles convergées) ; CR-F06 (`tv-auth/status` snake_case `device_code`, `tv_auth.py:298`) ; CR-F07 (livraison one-shot non atomique) ; CR-F08 (breaker à exactement 50 checks) ; CR-F09 (Passe B non déterministe) ; CR-F11 (épisodes de série DTO-inchangée non re-synchronisés).
-12. **Sécurité P2 (durcissement)** — CR-S02 (`/metrics` non-auth) ; CR-S03 (mots de passe Xtream **en clair** + backups non chiffrés) ; CR-S04 (clé Fernet tv-auth **dérivée du secret bearer**) ; CR-S05 (aucun rate-limit / anti-brute-force) ; CR-S06 (CORS défaut `*`, `config.py:61-63`) ; CR-S07 (CSRF sur `/admin`) ; CR-S08 (SSRF post-auth Xtream/images) ; CR-S09 (fuites d'erreurs verbeuses).
-13. **Perf P2** — CR-P03 (recherche `ILIKE '%term%'` non-sargable + COUNT-over-subquery = double full-scan) ; CR-P04 (pagination OFFSET profonde) ; CR-P05 (générateur + validation matérialisent tout le catalogue) ; CR-P06 (`ORDER BY random()`) ; CR-P07 (sérialisation grandes pages) ; CR-P08 (over-fetch KNN sous mix de types).
-14. **Conventions/archi P1-P2** — CR-A01 (logique métier + SQL brut dans routers `live`/`accounts`/`categories`/`stream`) ; CR-A02 (orchestration Plex-gen triplée + `sync.py:74` importe un symbole privé de `app.main`) ; CR-A03 (god-files `sync_worker.py` 1390 / `ai.py` 1228 / `nfo_import_service.py` 888) ; CR-A04 (3 conventions de montage de routers, auth par discipline) ; CR-C02 (`vod_count`/`series_count` snake_case sur le fil) ; CR-C03 (dicts bruts non typés dans `sync`/`media`/`categories`) ; CR-C04 (`commit_with_retry` non appliqué aux writes du request-path) ; CR-C05 (schéma dupliqué ORM↔migrations, WARNING duplicate-column à chaque boot).
-15. **Outillage/tests (debt)** — CR-C06/CR-T09 (aucun ruff/black/mypy/pytest-cov ni gate de couverture) ; CR-T10 (CI seulement sur `main`, pas `develop`) ; CR-T03/T04/T05/T06/T07 (sync-orchestration, lifespan/scheduler, validation/enrichment, `api_key_service`, 7 routers HTTP **non testés**) ; CR-C07 (`pydantic-settings` inutilisée) ; CR-C08 (helpers `{edition-}` morts, `naming.py:7,24`) ; CR-C09/CR-T11 (`HTTP_422_UNPROCESSABLE_ENTITY` déprécié dans `ai.py` + marks async mal posés).
-
-> Remédiation via `/fix-cleanroom` (ordre P0→debt). Roadmap détaillée : `docs/audit/cleanroom-2026-07-11/README.md`.
+1. `/api/meta/resolve`, `/detail`, `/episodes/{imdb_id}` renvoient des dicts bruts sans `response_model` (`api/meta.py:174,195,246`).
+2. Jeton Jellyfin dans la query string des URLs de transfert (`jellyfin_download_service.py:407`) : non persisté, logger `httpx` en WARNING ; fuite via `str(exc)` dans les erreurs persistées **à confirmer**.
+3. Client `jellyfin_api_service` non fermé au shutdown (`main.py:609-619`).
+4. Pas de métrique Prometheus Jellyfin / meta.
+5. `meta_local.db` non sauvegardée par `backup_db` (reconstructible, mais resync longue).
+6. `jellyfin_sync_service.py` = 1001 LOC (god-file naissant) ; `download_service.py` 1668 LOC ; `admin.py` 1825 LOC.
+7. Proxys meta : un `httpx.AsyncClient` par appel (`meta_proxy_service.py:125+`).
+8. Garde de sync meta et limiteur meta **process-local** (`meta_sync_service.py:68`, `rate_limit.py:287`) : valables seulement avec un worker uvicorn.
+9. `mypy app || true` non bloquant en CI (`tests.yml:38`) ; commentaire de gate de couverture périmé (`pyproject.toml:26`).
+10. Ancre périmée dans l'index de pièges généré (`.claude/skills/pitfalls/index/db-migrations.md` cite `main.py:226-227` → `:204,220`) : corriger la source `references/` puis régénérer.

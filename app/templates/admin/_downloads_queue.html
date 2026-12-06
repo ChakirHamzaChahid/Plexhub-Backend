@@ -56,8 +56,13 @@
         {% endif %}
       </td>
       <td class="px-2 py-1.5 text-slate-500 whitespace-nowrap">
-        {{ "%.1f"|format(job.bytes_downloaded / 1048576) }} Mo
-        {% if job.bytes_total %} / {{ "%.1f"|format(job.bytes_total / 1048576) }} Mo{% endif %}
+        <div>
+          {{ "%.1f"|format(job.bytes_downloaded / 1048576) }} Mo
+          {% if job.bytes_total %} / {{ "%.1f"|format(job.bytes_total / 1048576) }} Mo{% endif %}
+        </div>
+        {% if job.state == 'running' and job.speed_bps is not none %}
+        <div class="text-sky-600 font-medium mt-0.5">{{ "%.0f"|format(job.speed_bps / 1024) }} ko/s</div>
+        {% endif %}
       </td>
       <td class="px-2 py-1.5 text-right whitespace-nowrap">
         {% if job.state in ('queued', 'running') %}

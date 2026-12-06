@@ -144,18 +144,19 @@ class SlidingWindowLimiter:
         max_events: int,
         window_seconds: float,
         now: float | None = None,
+        cost: int = 1,
     ) -> None:
-        """Record one event for `key`.
+        """Record `cost` event(s) for `key` (default 1).
 
         Raises `RateLimitExceeded` if this would exceed `max_events` within
         the trailing `window_seconds`. A REJECTED call is NOT recorded (it
         doesn't count against the caller's own next attempt).
 
-        `max_events <= 0` disables the limiter entirely for this call
+        `max_events <= 0` or `cost <= 0` disables the limiter for this call
         (never records, never raises) — an explicit, documented opt-out,
         mirroring `check_pending_cap`'s own `cap <= 0` convention below.
         """
-        if max_events <= 0:
+        if max_events <= 0 or cost <= 0:
             return
         now = time.monotonic() if now is None else now
         window_start = now - window_seconds
@@ -173,11 +174,12 @@ class SlidingWindowLimiter:
         while events and events[0] <= window_start:
             events.popleft()
 
-        if len(events) >= max_events:
-            retry_after = events[0] + window_seconds - now
+        if len(events) + cost > max_events:
+            retry_after = (events[0] + window_seconds - now) if events else window_seconds
             raise RateLimitExceeded(retry_after)
 
-        events.append(now)
+        for _ in range(cost):
+            events.append(now)
 
     def _evict_if_full(self) -> None:
         """Defensive bound on dict size — see module docstring re: an
@@ -279,6 +281,12 @@ scrape_gateway_rate_limiter = SlidingWindowLimiter()
 # the routes that validate a write. Consumed by app/api/metadata_v1.py.
 metadata_rate_limiter = SlidingWindowLimiter()
 metadata_write_rate_limiter = SlidingWindowLimiter()
+
+# Local meta API `/api/meta/*`: per-API-KEY limit keyed by `Principal.key_id`
+# ("master" for the master secret), NEVER by IP. Consumed by
+# app/api/meta.py::enforce_meta_rate_limit (window 60 s,
+# `META_RATE_LIMIT_PER_MINUTE`, `<= 0` disables it).
+meta_rate_limiter = SlidingWindowLimiter()
 
 # Lot 4 (CR-S07, CR-S10): per-IP limiters for tv-auth endpoints and Basic Auth failures.
 tv_auth_approve_limiter = SlidingWindowLimiter()

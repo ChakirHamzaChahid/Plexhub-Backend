@@ -95,9 +95,9 @@ from pathlib import Path
 from sqlalchemy import func, select, update
 
 from app.config import settings
-from app.models.database import DownloadBatch, DownloadJob, Media, PlexMediaItem, XtreamAccount
-from app.services import download_service, plex_download_service
-from app.services.download_nfo import render_media_nfo, render_plex_media_nfo
+from app.models.database import DownloadBatch, DownloadJob, JellyfinMediaItem, Media, PlexMediaItem, XtreamAccount
+from app.services import download_service, jellyfin_download_service, plex_download_service
+from app.services.download_nfo import render_jellyfin_media_nfo, render_media_nfo, render_plex_media_nfo
 from app.services.download_service import (
     DownloadCanceled,
     DownloadDisabledError,
@@ -110,7 +110,7 @@ from app.services.download_service import (
 from app.services.stream_service import build_stream_url
 from app.utils import metrics
 from app.utils.db_retry import run_with_retry
-from app.utils.server_id import is_plex_server_id, parse_server_id
+from app.utils.server_id import is_jellyfin_server_id, is_plex_server_id, parse_server_id
 from app.utils.tasks import create_background_task
 from app.utils.time import now_ms
 
@@ -194,7 +194,11 @@ async def _refresh_queue_depth_gauge(session_factory) -> None:
 
 
 def _job_source(server_id: str | None) -> str:
-    return "plex" if server_id and is_plex_server_id(server_id) else "xtream"
+    if server_id and is_plex_server_id(server_id):
+        return "plex"
+    if server_id and is_jellyfin_server_id(server_id):
+        return "jellyfin"
+    return "xtream"
 
 
 async def run_drain_loop(session_factory) -> None:
@@ -320,6 +324,16 @@ async def _load_plex_media_item(
     return await run_with_retry(_do, op="load_plex_media_item")
 
 
+async def _load_jellyfin_media_item(
+    session_factory, server_id: str, rating_key: str,
+) -> JellyfinMediaItem | None:
+    async def _do():
+        async with session_factory() as db:
+            return await db.get(JellyfinMediaItem, (server_id, rating_key))
+
+    return await run_with_retry(_do, op="load_jellyfin_media_item")
+
+
 def _write_nfo_text(path: Path, text: str) -> None:
     """Atomically write the sidecar .nfo (tmp in same dir + os.replace). Sync —
     call via ``asyncio.to_thread``."""
@@ -338,6 +352,9 @@ async def _resolve_sidecar_nfo_xml(session_factory, job: DownloadJob) -> str | N
     if is_plex_server_id(job.server_id):
         item = await _load_plex_media_item(session_factory, job.server_id, job.rating_key)
         return render_plex_media_nfo(item) if item is not None else None
+    if is_jellyfin_server_id(job.server_id):
+        item = await _load_jellyfin_media_item(session_factory, job.server_id, job.rating_key)
+        return render_jellyfin_media_nfo(item) if item is not None else None
     media = await _load_media(session_factory, job.server_id, job.rating_key)
     return render_media_nfo(media) if media is not None else None
 
@@ -758,6 +775,18 @@ async def _run_job(session_factory, job_id: str, sem: asyncio.Semaphore) -> None
             hls_fallback_url = await plex_download_service.resolve_hls_fallback_url(
                 session_factory, job,
             )
+        elif is_jellyfin_server_id(job.server_id):
+            jf_urls = await jellyfin_download_service.resolve_job_urls(session_factory, job)
+            if not jf_urls:
+                await _mark_failed(
+                    session_factory, job_id, "source Jellyfin introuvable ou non synchronisée",
+                    source=source,
+                )
+                if batch_id:
+                    await _check_and_notify_batch_completion(session_factory, batch_id)
+                return
+            url = jf_urls[0]
+            fallback_urls = jf_urls[1:]
         else:
             account = await _load_account(session_factory, job.server_id)
             if account is None:

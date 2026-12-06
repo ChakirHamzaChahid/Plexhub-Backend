@@ -15,6 +15,7 @@ from app.api import (
     accounts,
     admin,
     admin_downloads,
+    admin_jellyfin_downloads,
     admin_plex_downloads,
     admin_unified_downloads,
     ai,
@@ -26,6 +27,7 @@ from app.api import (
     health,
     live,
     media,
+    meta,
     plex,
     plex_downloads,
     metadata_v1,
@@ -37,7 +39,7 @@ from app.api import (
 from app.utils.request_context import RequestIdLogFilter, RequestIdMiddleware
 from app.utils.job_health import mark_job_success, set_master, track_job
 
-APP_VERSION = "1.17.7"
+APP_VERSION = "1.18.0"
 
 # First run of the opt-in `epg_sync` job, counted from boot (see lifespan).
 _EPG_SYNC_FIRST_RUN_DELAY = timedelta(minutes=5)
@@ -416,6 +418,85 @@ async def lifespan(app: FastAPI):
                     misfire_grace_time=300,
                 )
 
+            if settings.JELLYFIN_SYNC_INTERVAL_HOURS > 0:
+
+                async def _scheduled_jellyfin_sync():
+                    from app.services import jellyfin_sync_service
+                    from app.db.database import async_session_factory
+
+                    await jellyfin_sync_service.run_full_sync(async_session_factory)
+
+                scheduler.add_job(
+                    track_job("jellyfin_catalogue_sync")(_scheduled_jellyfin_sync),
+                    "interval",
+                    hours=settings.JELLYFIN_SYNC_INTERVAL_HOURS,
+                    id="jellyfin_catalogue_sync",
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=300,
+                )
+
+            if settings.META_LOCAL_ENABLED and settings.META_LOCAL_SYNC_INTERVAL_HOURS > 0:
+
+                async def _scheduled_meta_sync():
+                    from app.db.database import async_session_factory
+                    from app.services import meta_sync_service, meta_v2_v3_sync_service
+
+                    async def _job():
+                        await meta_sync_service.run_full_meta_sync()
+                        await meta_v2_v3_sync_service.sync_tmdb_library_details(async_session_factory)
+
+                    # Single-run guard shared with POST /api/meta/sync.
+                    await meta_sync_service.run_exclusive(_job, name="meta_local_sync")
+
+                scheduler.add_job(
+                    track_job("meta_local_sync")(_scheduled_meta_sync),
+                    "interval",
+                    hours=settings.META_LOCAL_SYNC_INTERVAL_HOURS,
+                    id="meta_local_sync",
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=600,
+                )
+
+            if settings.META_LOCAL_ENABLED and settings.META_ANIME_SYNC_INTERVAL_HOURS > 0:
+
+                async def _scheduled_anime_sync():
+                    from app.services import meta_sync_service, meta_v2_v3_sync_service
+
+                    await meta_sync_service.run_exclusive(
+                        meta_v2_v3_sync_service.sync_anime_offline, name="meta_anime_sync",
+                    )
+
+                scheduler.add_job(
+                    track_job("meta_anime_sync")(_scheduled_anime_sync),
+                    "interval",
+                    hours=settings.META_ANIME_SYNC_INTERVAL_HOURS,
+                    id="meta_anime_sync",
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=600,
+                )
+
+            if settings.META_LOCAL_ENABLED and settings.META_TVMAZE_SYNC_INTERVAL_HOURS > 0:
+
+                async def _scheduled_tvmaze_sync():
+                    from app.services import meta_sync_service, meta_v2_v3_sync_service
+
+                    await meta_sync_service.run_exclusive(
+                        meta_v2_v3_sync_service.sync_tvmaze_index, name="meta_tvmaze_sync",
+                    )
+
+                scheduler.add_job(
+                    track_job("meta_tvmaze_sync")(_scheduled_tvmaze_sync),
+                    "interval",
+                    hours=settings.META_TVMAZE_SYNC_INTERVAL_HOURS,
+                    id="meta_tvmaze_sync",
+                    max_instances=1,
+                    coalesce=True,
+                    misfire_grace_time=600,
+                )
+
             scheduler.start()
 
             # Physical media download queue drain (PH-DL-06) — master-only,
@@ -468,6 +549,17 @@ async def lifespan(app: FastAPI):
                 await plex_sync_service.reap_sync_status(async_session_factory)
 
             create_background_task(_reap_plex_sync(), name="plex_sync_reap")
+
+            async def _init_jellyfin_sync():
+                from app.services import jellyfin_sync_service
+                from app.db.database import async_session_factory
+
+                await jellyfin_sync_service.reap_sync_status(async_session_factory)
+                if settings.JELLYFIN_SERVEUR and settings.JELLYFIN_USER and settings.JELLYFIN_PASSWORD:
+                    async with async_session_factory() as db:
+                        await jellyfin_sync_service.ensure_env_server_seeded(db)
+
+            create_background_task(_init_jellyfin_sync(), name="jellyfin_sync_init")
 
             # Non-blocking initial sync, then enrichment, then Plex generation
             async def initial_sync_then_enrich():
@@ -598,11 +690,13 @@ _MOUNT_GUARDED_ROUTERS = (
     (categories.router, "/api", verify_backend_secret),
     (live.router, "/api", verify_backend_secret),
     (media.router, "/api", verify_backend_secret),
+    (meta.router, "/api", verify_backend_secret),
     (stream.router, "/api", verify_backend_secret),
     (sync.router, "/api", verify_backend_secret),
     (plex.router, "/api", verify_backend_secret),
     (admin.router, "", verify_admin_basic_auth),
     (admin_downloads.router, "", verify_admin_basic_auth),
+    (admin_jellyfin_downloads.router, "", verify_admin_basic_auth),
     (admin_plex_downloads.router, "", verify_admin_basic_auth),
     (admin_unified_downloads.router, "", verify_admin_basic_auth),
 )
@@ -615,6 +709,7 @@ _SELF_OR_ROUTE_GUARDED_ROUTERS = (
     (tv_auth.router, "/api"),
     (ai.router, ""),
     (api_keys.router, ""),
+    (meta.admin_router, ""),
     (downloads.router, ""),
     (plex_downloads.router, ""),
     (enrichment.router, ""),

@@ -45,7 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.admin_downloads import _queue_context  # shared queue panel context
 from app.config import settings
 from app.db.database import get_db
-from app.services import plex_catalog_service
+from app.services import jellyfin_catalog_service, plex_catalog_service
 from app.services import unified_download_catalog_service as unified_catalog
 
 logger = logging.getLogger("plexhub.api.admin_unified_downloads")
@@ -80,7 +80,7 @@ def _parse_opt_int(raw: Optional[str]) -> Optional[int]:
 
 async def _load_cards(
     db: AsyncSession, *, media_type: str, search: Optional[str], genre: Optional[str],
-    plex_server_id: Optional[str], id_filter: str,
+    plex_server_id: Optional[str], jellyfin_server_id: Optional[str], id_filter: str,
     days: Optional[int], year: Optional[int], sort: str,
     page: int, page_size: int,
 ):
@@ -89,7 +89,9 @@ async def _load_cards(
     norm_sort = sort if sort in _SORT_OPTIONS else "title_asc"
     cards, total, truncated = await unified_catalog.list_unified(
         db, media_type=media_type, search=search or None, genre=genre or None,
-        plex_server_id=plex_server_id or None, id_filter=norm_id,
+        plex_server_id=plex_server_id or None,
+        jellyfin_server_id=jellyfin_server_id or None,
+        id_filter=norm_id,
         days=days, year=year, sort=norm_sort,
         limit=page_size, offset=offset,
     )
@@ -98,7 +100,7 @@ async def _load_cards(
 
 def _list_context(
     cards, total, truncated, offset,
-    *, page, page_size, media_type, search, genre, plex_server_id, id_filter,
+    *, page, page_size, media_type, search, genre, plex_server_id, jellyfin_server_id, id_filter,
     days, year, sort,
 ):
     # `catalogue_total` is the browse-count the list fragment renders. It is
@@ -112,6 +114,7 @@ def _list_context(
         "page": page, "page_size": page_size, "type": media_type,
         "search": search or "", "genre": genre or "",
         "plex_server_id": plex_server_id or "",
+        "jellyfin_server_id": jellyfin_server_id or "",
         "id_filter": id_filter if id_filter in _ID_FILTERS else "all",
         "days": str(days) if days else "",
         "year": str(year) if year else "",
@@ -130,6 +133,7 @@ async def admin_unified_downloads_index(
     search: Optional[str] = Query(None),
     genre: Optional[str] = Query(None),
     plex_server_id: Optional[str] = Query(None),
+    jellyfin_server_id: Optional[str] = Query(None),
     id_filter: str = Query("all"),
     days: Optional[str] = Query(None),
     year: Optional[str] = Query(None),
@@ -138,24 +142,30 @@ async def admin_unified_downloads_index(
     page_size: int = Query(24, ge=6, le=200),
     db: AsyncSession = Depends(get_db),
 ):
+    # Read-only GET: the `.env` Jellyfin server is seeded by the master boot
+    # task and by `run_full_sync` (POST /admin/jellyfin-downloads/sync), never
+    # from a GET handler.
     media_type = type if type in ("movie", "show") else "movie"
     days_i = _parse_opt_int(days)
     year_i = _parse_opt_int(year)
     cards, total, truncated, offset = await _load_cards(
         db, media_type=media_type, search=search, genre=genre,
-        plex_server_id=plex_server_id, id_filter=id_filter,
-        days=days_i, year=year_i, sort=sort,
+        plex_server_id=plex_server_id, jellyfin_server_id=jellyfin_server_id,
+        id_filter=id_filter, days=days_i, year=year_i, sort=sort,
         page=page, page_size=page_size,
     )
     ctx = _list_context(
         cards, total, truncated, offset,
         page=page, page_size=page_size, media_type=media_type,
-        search=search, genre=genre, plex_server_id=plex_server_id, id_filter=id_filter,
+        search=search, genre=genre, plex_server_id=plex_server_id,
+        jellyfin_server_id=jellyfin_server_id, id_filter=id_filter,
         days=days_i, year=year_i, sort=sort,
     )
     ctx["plex_enabled"] = bool(settings.PLEX_ACCOUNT_TOKEN)
     ctx["plex_servers"] = await plex_catalog_service.list_servers(db)
     ctx["sync_status"] = await plex_catalog_service.get_sync_status(db)
+    ctx["jellyfin_servers"] = await jellyfin_catalog_service.list_servers(db)
+    ctx["jellyfin_sync_status"] = await jellyfin_catalog_service.get_sync_status(db)
     ctx.update(await _queue_context(db))
     return templates.TemplateResponse(request, "admin/unified_downloads.html", ctx)
 
@@ -167,6 +177,7 @@ async def admin_unified_downloads_list_fragment(
     search: Optional[str] = Query(None),
     genre: Optional[str] = Query(None),
     plex_server_id: Optional[str] = Query(None),
+    jellyfin_server_id: Optional[str] = Query(None),
     id_filter: str = Query("all"),
     days: Optional[str] = Query(None),
     year: Optional[str] = Query(None),
@@ -180,8 +191,8 @@ async def admin_unified_downloads_list_fragment(
     year_i = _parse_opt_int(year)
     cards, total, truncated, offset = await _load_cards(
         db, media_type=media_type, search=search, genre=genre,
-        plex_server_id=plex_server_id, id_filter=id_filter,
-        days=days_i, year=year_i, sort=sort,
+        plex_server_id=plex_server_id, jellyfin_server_id=jellyfin_server_id,
+        id_filter=id_filter, days=days_i, year=year_i, sort=sort,
         page=page, page_size=page_size,
     )
     return templates.TemplateResponse(
@@ -189,7 +200,8 @@ async def admin_unified_downloads_list_fragment(
         _list_context(
             cards, total, truncated, offset,
             page=page, page_size=page_size, media_type=media_type,
-            search=search, genre=genre, plex_server_id=plex_server_id, id_filter=id_filter,
+            search=search, genre=genre, plex_server_id=plex_server_id,
+            jellyfin_server_id=jellyfin_server_id, id_filter=id_filter,
             days=days_i, year=year_i, sort=sort,
         ),
     )

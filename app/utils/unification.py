@@ -1,4 +1,7 @@
 import re
+
+from sqlalchemy import and_, or_
+
 from app.utils.string_normalizer import normalize_for_sorting
 
 
@@ -57,3 +60,31 @@ def calculate_display_rating(
     writers disagreeing and flip-flopping `display_rating` on every run.
     """
     return scraped_rating or audience_rating or rating or 0.0
+
+
+# ── Id-provenance filter shared by the download catalogues ─────────────────
+# `id_filter` values of the unified download screen: "all" | "has_id" |
+# "imdb" | "tmdb" | "none". One definition, used in SQL (Plex/Jellyfin) and in
+# memory (Xtream groups, whose converged key only exists after aggregation),
+# so every source is filtered BEFORE its per-source cap, identically.
+_ID_PREFIXES = {"has_id": ("imdb://", "tmdb://"), "imdb": ("imdb://",), "tmdb": ("tmdb://",)}
+ID_FILTERS = ("all", "has_id", "imdb", "tmdb", "none")
+
+
+def unification_id_matches(unification_id: str | None, id_filter: str | None) -> bool:
+    """True when *unification_id* passes *id_filter* (unknown filter = "all")."""
+    uid = unification_id or ""
+    if id_filter == "none":
+        return not uid.startswith(_ID_PREFIXES["has_id"])
+    prefixes = _ID_PREFIXES.get(id_filter or "all")
+    return True if prefixes is None else uid.startswith(prefixes)
+
+
+def unification_id_filter_clause(column, id_filter: str | None):
+    """SQL twin of :func:`unification_id_matches`; ``None`` means "no filter"."""
+    if id_filter == "none":
+        return and_(*(~column.like(f"{p}%") for p in _ID_PREFIXES["has_id"]))
+    prefixes = _ID_PREFIXES.get(id_filter or "all")
+    if prefixes is None:
+        return None
+    return or_(*(column.like(f"{p}%") for p in prefixes))

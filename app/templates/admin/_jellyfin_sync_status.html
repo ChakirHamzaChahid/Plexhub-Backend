@@ -1,0 +1,14 @@
+<div id="jellyfin-sync-status"
+     {% if jellyfin_sync_status.state == 'running' %}
+     hx-get="/admin/jellyfin-downloads/sync-status" hx-trigger="every 2s" hx-swap="outerHTML"
+     {% endif %}
+     class="flex items-center gap-2 text-xs">
+  {% if jellyfin_sync_status.state == 'running' %}
+  <span class="inline-block px-2 py-0.5 rounded-full bg-purple-100 text-purple-700">synchronisation…</span>
+  {% else %}
+  <span class="inline-block px-2 py-0.5 rounded-full bg-slate-200 text-slate-600">prêt</span>
+  {% endif %}
+  {% if jellyfin_sync_status.error %}
+  <span class="text-rose-600" title="{{ jellyfin_sync_status.error }}">erreur</span>
+  {% endif %}
+</div>

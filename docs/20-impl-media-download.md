@@ -76,6 +76,33 @@ DOWNLOAD_READ_TIMEOUT: int = _safe_int("DOWNLOAD_READ_TIMEOUT", 120)         # h
 `DOWNLOAD_DIR` **non défini** = feature désactivée : l'enqueue renvoie un fragment/erreur explicite et crée **0 job** (garde
 analogue à `PLEX_LIBRARY_DIR` dans `admin.py::admin_import_nfo_run`). Le worker log `download disabled` et no-op si vide.
 
+### 2.1 Racines par bibliothèque (`DOWNLOAD_MOVIES_DIR` / `DOWNLOAD_SERIES_DIR` / `DOWNLOAD_ANIME_DIR`)
+
+Ajout postérieur (commits `1399070`, `e4d1ab9`) : trois racines **optionnelles** qui posent les fichiers directement dans les
+dossiers des bibliothèques Plex/Jellyfin (`app/config.py`, `os.getenv(...).strip()`, défaut `""`).
+
+| Variable | Préfixe relatif stocké dans `download_job.dest_path` | Repli si vide |
+|---|---|---|
+| `DOWNLOAD_MOVIES_DIR` | `Movies/<Titre (Année)>/<Titre (Année)>.<ext>` | `DOWNLOAD_DIR/Movies/…` |
+| `DOWNLOAD_SERIES_DIR` | `Series/<Série>/Season NN/<Série> - SxxEyy.<ext>` | `DOWNLOAD_DIR/Series/…` |
+| `DOWNLOAD_ANIME_DIR` | `Anime/<Série>/Season NN/…` (ou `Anime/<Titre (Année)>/…` si forcé pour un film) | `DOWNLOAD_DIR/Anime/…` |
+
+- `dest_path` reste **relatif** ; `resolve_confined` choisit la racine d'après le **premier segment** (`Movies/`, `Series/`,
+  `Anime/`) puis applique le même confinement `realpath` (F-007) sous la racine retenue. `DOWNLOAD_DIR` reste la garde
+  d'activation : sans lui, aucune racine par bibliothèque n'est utilisée.
+- **Choix de la bibliothèque** (`download_service.resolve_target_library` / `resolve_series_target_library`) : un choix
+  explicite de l'opérateur (`target_library` = `movies|series|anime`) gagne toujours. Sinon un film va en `Movies/` ; une
+  série est résolue **une seule fois pour toute la série** à partir des genres des fiches `show` (toutes les lignes `show`
+  qui partagent l'`unification_id`, dans `media`, `plex_media_item` et `jellyfin_media_item`) — jamais des genres d'un
+  épisode — pour que tous les épisodes d'une série, quels que soient le scope (`series_all`/`seasons`/`episodes`) et la
+  source, atterrissent dans la même racine.
+- **Détection « anime »** (`is_anime_metadata`) : correspondance par **mot entier** (après casefold + suppression des
+  accents) sur `anime`/`animes` (donc « Animé(s) ») et `japanimation`, plus les expressions « animation japonaise » /
+  « japanese animation ». Le genre générique **« Animation » seul n'est PAS anime** (Pixar, Arcane… restent en
+  `Movies/`/`Series/`), « Dessin(s) animé(s) » non plus, et une sous-chaîne (« Animated ») ne déclenche jamais.
+- Le script de reprise NTFS `python -m app.scripts.rename_download_illegal_chars` parcourt **toutes** les racines
+  configurées (`DOWNLOAD_DIR` + les trois racines par bibliothèque, dédoublonnées), dry-run par défaut.
+
 ---
 
 ## 3. Schéma DB — migration 018 (owner : `db-migration-specialist`, **Risky / needs-approval**)

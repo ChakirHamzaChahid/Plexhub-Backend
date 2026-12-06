@@ -72,3 +72,15 @@ Livré : 9 routes, scopes `scrape`/`scrape.admin`, table `scrape_cache`, migrati
 - **Observabilité minimale** — une seule métrique (`plexhub_scrape_gateway_requests_total{route,outcome}`, zéro-initialisée) ; pas de latence par route ni de métrique d'entrées en cache (la taille se lit par `GET /cache/stats`, hors Prometheus). Même angle mort que `AUDIT-P8-002`.
 - **Panne de la base pendant l'authentification** — `api_key_service.resolve` avale toute exception ⇒ 401 `invalid_api_key` que le client ne réessaie pas (comportement existant, documenté au PRD, non modifié).
 - **SSRF** — `tmdb_service`/`omdb_service` (hôtes fixes) restent hors du vetting `app/utils/ssrf.py` (cf. piège 19e) ; la passerelle ne fait aucun appel sortant dont l'hôte vienne du client (aucune URL en entrée).
+
+## Delta Jellyfin / meta locale / routage bibliothèques (`/refresh-context` 2026-12-06, HEAD `717c0ad`)
+Constats ouverts relevés à la cartographie (non audités en clean-room ; commits `1c9f45f`..`098cec6`, sur `develop` seulement). Détail des flux : `docs/architecture/flux-cles.md` §5.17–§5.19.
+- **Contrats** — `/api/meta/resolve`, `/detail`, `/episodes/{imdb_id}` sans `response_model` (dicts bruts, absents du schéma OpenAPI typé) : `app/api/meta.py:174,195,246`.
+- **Secrets** — jeton Jellyfin en query string `api_key=` dans les URLs de transfert re-dérivées au worker (`app/services/jellyfin_download_service.py:407`), jamais persisté ; non-fuite via `str(exc)` dans `download_job.error` / `jellyfin_server` **à confirmer** (`_bounded_error` `jellyfin_sync_service.py:51` borne la longueur seulement).
+- **Cycle de vie** — client `jellyfin_api_service` (singleton `:402`) non fermé au shutdown (`app/main.py:609-619`).
+- **Observabilité** — aucune métrique Prometheus Jellyfin ni meta (`app/utils/metrics.py`).
+- **Sauvegarde** — `DATA_DIR/meta_local.db` hors `scripts/backup_db.py` (reconstructible par resync, mais longue).
+- **Taille** — `jellyfin_sync_service.py` 1001 LOC, `download_service.py` 1668 LOC, `api/admin.py` 1825 LOC.
+- **Perf** — proxys meta : un `httpx.AsyncClient` par appel (`meta_proxy_service.py:125,171`) ; consolidateur `follow_redirects=True` sur hôtes fixes (`meta_consolidator_service.py:79`).
+- **État process-local** — garde de sync meta (`meta_sync_service.py:68`) et `meta_rate_limiter` (`app/utils/rate_limit.py:287`) : corrects avec un seul worker uvicorn uniquement (même limite que piège 7).
+- **Outillage** — `mypy app || true` non bloquant (`.github/workflows/tests.yml:38`) ; commentaire `pyproject.toml:26` cite un gate à 70 alors que `:35` impose 73 ; piège #7 (`.claude/skills/pitfalls/references/db-migrations.md:5`) cite `main.py:226-227` au lieu de `:204,220`.

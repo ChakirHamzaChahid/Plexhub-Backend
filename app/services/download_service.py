@@ -22,7 +22,9 @@ import asyncio
 import json
 import logging
 import os
+import re
 import shutil
+import unicodedata
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
@@ -33,7 +35,14 @@ from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.models.database import DownloadBatch, DownloadJob, Media, XtreamAccount
+from app.models.database import (
+    DownloadBatch,
+    DownloadJob,
+    JellyfinMediaItem,
+    Media,
+    PlexMediaItem,
+    XtreamAccount,
+)
 from app.models.schemas import DownloadJobResponse
 from app.services.aggregation_service import canonical_title_year
 from app.services.media_service import media_service
@@ -166,16 +175,45 @@ def _sanitize_segment(name: str, *, fallback: str) -> str:
     )
 
 
-_ANIME_KEYWORDS = ("anime", "animé", "japanim", "animation")
+# Whole-token anime markers, compared AFTER casefold + accent stripping
+# ("Animé"/"Animés" -> "anime"/"animes"). Deliberately NOT "animation": a
+# Western animated film/series (Pixar, Arcane, Les Simpson…) carries the
+# TMDB/Plex genre "Animation" and must stay in Movies/ or Series/.
+# "japanimation" is an explicit, intended marker (it only ever means anime).
+_ANIME_TOKENS = frozenset({"anime", "animes", "japanimation"})
+# Two-token phrases that unambiguously mean anime even though each token alone
+# does not ("Animation japonaise", "Japanese animation").
+_ANIME_BIGRAMS = frozenset({("animation", "japonaise"), ("japanese", "animation")})
+_CARTOON_PREFIXES = frozenset({"dessin", "dessins"})
+_TOKEN_RE = re.compile(r"\w+", re.UNICODE)
+
+
+def _anime_tokens(text: str) -> list[str]:
+    folded = unicodedata.normalize("NFKD", text.casefold())
+    stripped = "".join(ch for ch in folded if not unicodedata.combining(ch))
+    return _TOKEN_RE.findall(stripped)
 
 
 def is_anime_metadata(
     genres: Optional[str] = None,
     category_name: Optional[str] = None,
 ) -> bool:
-    """Return True when genres or category_name indicate an anime/animated show."""
-    haystack = f"{genres or ''} {category_name or ''}".lower()
-    return any(kw in haystack for kw in _ANIME_KEYWORDS)
+    """True when genres or category_name carry an anime marker AS A WHOLE TOKEN.
+
+    Substrings never match ("Animated", "Animalier", "Animation" are not
+    anime); the generic "Animation" genre alone is NOT anime.
+    """
+    for field in (genres, category_name):
+        if not field:
+            continue
+        tokens = _anime_tokens(field)
+        for i, tok in enumerate(tokens):
+            # "Dessin(s) animé(s)" is French for (Western) cartoons, not anime.
+            if tok in _ANIME_TOKENS and (i == 0 or tokens[i - 1] not in _CARTOON_PREFIXES):
+                return True
+        if any(pair in _ANIME_BIGRAMS for pair in zip(tokens, tokens[1:])):
+            return True
+    return False
 
 
 def resolve_target_library(
@@ -192,6 +230,50 @@ def resolve_target_library(
     if media_type == "movie":
         return "movies"
     if is_anime_metadata(genres=genres, category_name=category_name):
+        return "anime"
+    return "series"
+
+
+async def resolve_series_target_library(
+    db: AsyncSession,
+    *,
+    target_library: Optional[str],
+    unification_id: Optional[str],
+    show_genres: Optional[list[Optional[str]]] = None,
+) -> str:
+    """Resolve the target library ONCE for a whole series (all its episodes).
+
+    An explicit operator choice wins. Otherwise the decision reads only
+    SERIES-level metadata — never per-episode genres — so every episode job of
+    one show lands in the same root whatever the scope (`series_all` /
+    `seasons` / `episodes`) or the source (Xtream / Plex / Jellyfin):
+
+      * the genres of EVERY `show` row sharing `unification_id`, across the
+        three catalogue tables (`media`, `plex_media_item`,
+        `jellyfin_media_item`) — independent of which source was picked;
+      * plus `show_genres` (the show rows the caller already loaded — the
+        only signal left when `unification_id` is empty).
+
+    Anime if ANY of those show-level rows carries an anime marker; else series.
+    """
+    explicit = (target_library or "").strip().lower()
+    if explicit in ("movies", "series", "anime"):
+        return explicit
+
+    genres: list[str] = [g for g in (show_genres or []) if g]
+    uid = (unification_id or "").strip()
+    if uid:
+        for model in (Media, PlexMediaItem, JellyfinMediaItem):
+            rows = (await db.execute(
+                select(model.genres).where(
+                    model.type == "show",
+                    model.unification_id == uid,
+                    model.genres.is_not(None),
+                )
+            )).scalars().all()
+            genres.extend(g for g in rows if g)
+
+    if any(is_anime_metadata(genres=g) for g in genres):
         return "anime"
     return "series"
 
@@ -1120,9 +1202,10 @@ async def enqueue_selection(
             return EnqueueResult(jobs=[], batch_id=None, error="aucun épisode disponible")
 
         show_title, show_year = canonical_title_year(show_row)
-        eff_lib = resolve_target_library(
-            "episode", target_library=target_library,
-            genres=show_row.genres, category_name=getattr(show_row, "category_name", None),
+        eff_lib = await resolve_series_target_library(
+            db, target_library=target_library,
+            unification_id=unification_id or show_row.unification_id,
+            show_genres=[show_row.genres],
         )
         batch = DownloadBatch(
             id=uuid.uuid4().hex,
@@ -1218,7 +1301,7 @@ async def _persist_episode_batch(
     episodes: list[Media],
     show_title_for: Callable[[Media], Optional[str]],
     op: str,
-    target_library: Optional[str] = None,
+    library: str,
 ) -> EnqueueResult:
     """Create one `DownloadBatch` + one `DownloadJob` per episode, deduped
     against any existing non-terminal job for the same `(server_id,
@@ -1226,7 +1309,9 @@ async def _persist_episode_batch(
     only in how `episodes`/`batch_title`/`show_title_for` were resolved by
     the caller. `batch_server_id`/`batch_rating_key` are the FIRST pick —
     used only for the batch's back-nav fields, never to filter `episodes`
-    (each episode already carries its own source)."""
+    (each episode already carries its own source). `library` is the
+    series-level root resolved ONCE by `resolve_series_target_library` —
+    never re-derived per episode."""
     batch = DownloadBatch(
         id=uuid.uuid4().hex,
         media_type=media_type or "show",
@@ -1255,15 +1340,11 @@ async def _persist_episode_batch(
             continue
 
         show_title = show_title_for(ep) or "Unknown"
-        eff_lib = resolve_target_library(
-            "episode", target_library=target_library,
-            genres=ep.genres, category_name=getattr(ep, "category_name", None),
-        )
         dest_path = compute_dest_path(
             media_type="episode", title=show_title, year=None,
             season=ep.parent_index, episode=ep.index,
             ext=_ext_from_rating_key(ep.rating_key),
-            target_library=eff_lib,
+            target_library=library,
         )
         job = DownloadJob(
             id=uuid.uuid4().hex,
@@ -1303,13 +1384,13 @@ async def _persist_episode_batch(
     return EnqueueResult(jobs=jobs, batch_id=batch.id, error=None)
 
 
-async def _resolve_show_title(
+async def _load_show_row(
     db: AsyncSession, server_id: str, series_rating_key: str,
-) -> Optional[str]:
-    """`Media(server_id, rating_key=series_rating_key, type='show')`'s title,
-    or `None` if that row doesn't exist (caller falls back to an episode's
-    own `grandparent_title`)."""
-    show_row = (await db.execute(
+) -> Optional[Media]:
+    """`Media(server_id, rating_key=series_rating_key, type='show')` or `None`
+    (caller then falls back to an episode's own `grandparent_title`). Also the
+    source of the SERIES-level genres fed to `resolve_series_target_library`."""
+    return (await db.execute(
         select(Media)
         .where(
             Media.server_id == server_id,
@@ -1318,7 +1399,6 @@ async def _resolve_show_title(
         )
         .limit(1)
     )).scalars().first()
-    return show_row.title if show_row is not None else None
 
 
 async def _enqueue_seasons(
@@ -1333,6 +1413,7 @@ async def _enqueue_seasons(
         return EnqueueResult(jobs=[], batch_id=None, error="aucune sélection")
 
     show_title_cache: dict[tuple[str, str], Optional[str]] = {}
+    show_genres: list[Optional[str]] = []
     episodes: list[Media] = []
     seen_pk: set[tuple[str, str]] = set()
 
@@ -1348,7 +1429,10 @@ async def _enqueue_seasons(
         )).scalars().all())
 
         if cache_key not in show_title_cache:
-            title = await _resolve_show_title(db, srv, series_rk)
+            show_row = await _load_show_row(db, srv, series_rk)
+            title = show_row.title if show_row is not None else None
+            if show_row is not None:
+                show_genres.append(show_row.genres)
             if title is None and rows:
                 title = rows[0].grandparent_title
             show_title_cache[cache_key] = title
@@ -1375,7 +1459,11 @@ async def _enqueue_seasons(
         db, media_type=media_type, unification_id=unification_id,
         scope="seasons", batch_server_id=first_srv, batch_rating_key=first_series_rk,
         batch_title=batch_title, episodes=episodes, show_title_for=_show_title_for,
-        op="enqueue_seasons", target_library=target_library,
+        op="enqueue_seasons",
+        library=await resolve_series_target_library(
+            db, target_library=target_library, unification_id=unification_id,
+            show_genres=show_genres,
+        ),
     )
 
 
@@ -1392,6 +1480,7 @@ async def _enqueue_episodes(
         return EnqueueResult(jobs=[], batch_id=None, error="aucune sélection")
 
     show_title_cache: dict[tuple[str, str], Optional[str]] = {}
+    show_genres: list[Optional[str]] = []
     episodes: list[Media] = []
     seen_pk: set[tuple[str, str]] = set()
 
@@ -1411,8 +1500,12 @@ async def _enqueue_episodes(
 
         show_key = (ep.server_id, ep.grandparent_rating_key)
         if show_key not in show_title_cache and ep.grandparent_rating_key:
-            title = await _resolve_show_title(db, ep.server_id, ep.grandparent_rating_key)
-            show_title_cache[show_key] = title if title is not None else ep.grandparent_title
+            show_row = await _load_show_row(db, ep.server_id, ep.grandparent_rating_key)
+            if show_row is not None:
+                show_genres.append(show_row.genres)
+                show_title_cache[show_key] = show_row.title
+            else:
+                show_title_cache[show_key] = ep.grandparent_title
 
     if not episodes:
         return EnqueueResult(jobs=[], batch_id=None, error="aucun épisode disponible")
@@ -1428,7 +1521,11 @@ async def _enqueue_episodes(
         db, media_type=media_type, unification_id=unification_id,
         scope="episodes", batch_server_id=first_srv, batch_rating_key=first_ep_rk,
         batch_title=batch_title, episodes=episodes, show_title_for=_show_title_for,
-        op="enqueue_episodes", target_library=target_library,
+        op="enqueue_episodes",
+        library=await resolve_series_target_library(
+            db, target_library=target_library, unification_id=unification_id,
+            show_genres=show_genres,
+        ),
     )
 
 

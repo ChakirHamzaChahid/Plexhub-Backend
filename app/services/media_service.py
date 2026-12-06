@@ -19,7 +19,11 @@ from app.services import account_outage_service
 from app.utils.metrics import unified_path_total
 from app.utils.server_id import build_server_id
 from app.utils.time import now_ms
-from app.utils.unification import calculate_history_group_key, calculate_unification_id
+from app.utils.unification import (
+    calculate_history_group_key,
+    calculate_unification_id,
+    unification_id_matches,
+)
 from app.utils.ttl_cache import TTLCache
 
 logger = logging.getLogger("plexhub.media")
@@ -314,8 +318,15 @@ class MediaService:
         search: Optional[str] = None,
         genre: Optional[str] = None,
         year: Optional[int] = None,
+        id_filter: Optional[str] = None,
+        added_since_ms: Optional[int] = None,
     ) -> tuple[list[MovieGroup], int]:
         """Aggregate movie/show rows across ALL accounts by unification_id.
+
+        ``id_filter`` / ``added_since_ms`` (unified download screen) are
+        GROUP-level filters — the converged key and the representative row only
+        exist after aggregation — applied to the full group list BEFORE the
+        ``offset``/``limit`` slice, so a caller's cap never hides a match.
 
         Returns (page_of_groups, total_groups). Grouping is in-memory over the
         filtered, category-allowed rows (the same logic the Plex/Jellyfin
@@ -351,7 +362,8 @@ class MediaService:
         #     `_unified_list_from_snapshot` returned None (snapshot empty/never
         #     built for this media_type) — this is the silent-degradation
         #     scenario the finding is about; it should page an on-call.
-        if search is None and genre is None and year is None:
+        group_filtered = (id_filter not in (None, "all")) or added_since_ms is not None
+        if search is None and genre is None and year is None and not group_filtered:
             snapshot = await self._unified_list_from_snapshot(
                 db, media_type, limit, offset,
             )
@@ -415,6 +427,17 @@ class MediaService:
             # the aggregation.
             groups = await asyncio.to_thread(_aggregate_and_sort_movies, rows)
             _unified_groups_cache.set(cache_key, groups)
+
+        if group_filtered:
+            # A NEW list: the cached `groups` stays the unfiltered snapshot.
+            groups = [
+                g for g in groups
+                if unification_id_matches(g.key, id_filter)
+                and (
+                    added_since_ms is None
+                    or (getattr(g.best, "added_at", None) or 0) >= added_since_ms
+                )
+            ]
 
         total = len(groups)
         # `groups` is the cached list itself — slicing returns a NEW list and

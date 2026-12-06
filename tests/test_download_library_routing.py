@@ -14,7 +14,9 @@ def test_resolve_target_library_auto_and_explicit():
     assert download_service.resolve_target_library("movie", genres="Animation") == "movies"
     assert download_service.resolve_target_library("movie", target_library="anime") == "anime"
     assert download_service.resolve_target_library("episode", genres="Action, Drama") == "series"
-    assert download_service.resolve_target_library("episode", genres="Animation, Action") == "anime"
+    # Generic "Animation" (Western cartoons: Arcane, Les Simpson…) is NOT anime.
+    assert download_service.resolve_target_library("episode", genres="Animation, Action") == "series"
+    assert download_service.resolve_target_library("episode", genres="Anime, Action") == "anime"
     assert download_service.resolve_target_library("episode", category_name="Séries Animés VOSTFR") == "anime"
     assert download_service.resolve_target_library(
         "episode", target_library="series", genres="Animation",

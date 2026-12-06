@@ -271,6 +271,22 @@ class OMDbService:
         the same way to budget against `OMDB_DAILY_LIMIT`."""
         return self.real_request_count
 
+    def budget_exhausted(self) -> bool:
+        """Public view of the shared `OMDB_DAILY_LIMIT` budget (same counter
+        as `_budget_exhausted`), for callers that issue their own OMDb HTTP
+        call (e.g. `meta_proxy_service.proxy_omdb`)."""
+        return self._budget_exhausted()
+
+    def record_external_request(self, n: int = 1) -> None:
+        """Charge `n` real OMDb HTTP attempts made OUTSIDE `_request` against
+        the shared budget (`real_request_count`) and the active
+        `count_requests()` tally, so every OMDb spend in the process draws
+        from ONE `OMDB_DAILY_LIMIT` budget."""
+        self.real_request_count += n
+        tally = _request_tally.get()
+        if tally is not None:
+            tally.add(n)
+
     def reset_request_count(self) -> None:
         """Reset the real-call counter. Same in-process-only, per-run-budget
         caveat as `tmdb_service.reset_request_count` (not a persisted 24h

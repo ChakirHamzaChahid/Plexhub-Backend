@@ -72,6 +72,7 @@ def _reset_rate_limiters():
     rl.scrape_gateway_rate_limiter.reset()
     rl.metadata_rate_limiter.reset()
     rl.metadata_write_rate_limiter.reset()
+    rl.meta_rate_limiter.reset()
     yield
     rl.tv_auth_start_rate_limiter.reset()
     rl.tv_auth_start_pending_ip_limiter.reset()

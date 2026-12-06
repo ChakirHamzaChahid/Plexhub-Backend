@@ -36,3 +36,23 @@ def parse_plex_server_id(server_id: str) -> str | None:
 
 def is_plex_server_id(server_id: str) -> bool:
     return bool(server_id) and server_id.startswith(PLEX_SERVER_ID_PREFIX)
+
+
+# --- Jellyfin servers download source (feature "Télécharger Jellyfin") ----
+JELLYFIN_SERVER_ID_PREFIX = "jellyfin_"
+
+
+def build_jellyfin_server_id(server_raw_id: str) -> str:
+    """Build server_id from a Jellyfin server id."""
+    return f"{JELLYFIN_SERVER_ID_PREFIX}{server_raw_id}"
+
+
+def parse_jellyfin_server_id(server_id: str) -> str | None:
+    """Extract raw Jellyfin server id from 'jellyfin_{id}'. None if not a Jellyfin server_id."""
+    if server_id and server_id.startswith(JELLYFIN_SERVER_ID_PREFIX):
+        return server_id[len(JELLYFIN_SERVER_ID_PREFIX):]
+    return None
+
+
+def is_jellyfin_server_id(server_id: str) -> bool:
+    return bool(server_id) and server_id.startswith(JELLYFIN_SERVER_ID_PREFIX)

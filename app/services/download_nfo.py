@@ -17,7 +17,7 @@ from __future__ import annotations
 import logging
 from typing import Optional
 
-from app.models.database import Media, PlexMediaItem
+from app.models.database import JellyfinMediaItem, Media, PlexMediaItem
 from app.plex_generator.models import PlexEpisode, PlexMovie
 from app.plex_generator.nfo_builder import build_episode_nfo, build_movie_nfo
 
@@ -131,6 +131,43 @@ def render_plex_media_nfo(item: PlexMediaItem) -> Optional[str]:
             # the best available value is "Unknown" (a P2 could capture the show
             # title at sync for a richer <showtitle>).
             series_title="Unknown",
+            season_num=item.parent_index if item.parent_index is not None else 0,
+            episode_num=item.index if item.index is not None else 0,
+            title=item.title,
+            summary=None,
+            duration_ms=item.duration_ms,
+            thumb_url=None,
+        )
+        return build_episode_nfo(episode)
+
+    return None
+
+
+def render_jellyfin_media_nfo(item: JellyfinMediaItem) -> Optional[str]:
+    """Return the `.nfo` XML for a downloaded `JellyfinMediaItem` row."""
+    if item.type == "movie":
+        movie = PlexMovie(
+            source_id=item.jellyfin_item_id or item.rating_key,
+            title=item.title or "Unknown",
+            is_adult=False,
+            year=item.year,
+            poster_url=None,
+            fanart_url=None,
+            genres=item.genres,
+            summary=None,
+            imdb_id=item.imdb_id,
+            tmdb_id=_tmdb_int(item.tmdb_id),
+            content_rating=None,
+            rating=None,
+            duration_ms=item.duration_ms,
+            cast=None,
+        )
+        return build_movie_nfo(movie)
+
+    if item.type == "episode":
+        episode = PlexEpisode(
+            source_id=item.jellyfin_item_id or item.rating_key,
+            series_title=item.series_title or "Unknown",
             season_num=item.parent_index if item.parent_index is not None else 0,
             episode_num=item.index if item.index is not None else 0,
             title=item.title,

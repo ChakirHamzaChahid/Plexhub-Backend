@@ -135,3 +135,60 @@ class TestLot13TitleCleaningRegressions:
         )
         assert clean_title("Hartley Coeurs A Vif L'integrale") == ("Hartley Coeurs A Vif", None)
         assert clean_title("Over There L'intégrale de la série") == ("Over There", None)
+
+
+class TestConservativeIntegraleAndPipeStripping:
+    """Real titles that the former `.*$` / generic pipe rules destroyed."""
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            # The word is part of the title, not a pack marker: keep every word.
+            ("Calcul intégral pour les nuls", "Calcul intégral pour les nuls"),
+            ("Le Ski intégral (2019)", "Le Ski intégral"),
+            ("Mathématiques intégrale et dérivée", "Mathématiques intégrale et dérivée"),
+            # English "integral" is never a French pack marker.
+            ("The Integral Trees", "The Integral Trees"),
+            ("Integral Man 2021", "Integral Man"),
+        ],
+    )
+    def test_integrale_in_real_titles_survives(self, raw, expected):
+        assert clean_title(raw)[0] == expected
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("Mad Men Intégrale Saisons 1 à 7", "Mad Men"),
+            ("Friends L'intégrale", "Friends"),
+            ("Kaamelott Integrale Complete MULTI 1080p", "Kaamelott"),
+        ],
+    )
+    def test_integrale_pack_markers_still_stripped(self, raw, expected):
+        assert clean_title(raw)[0] == expected
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("SHERLOCK | The Abominable Bride", "SHERLOCK | The Abominable Bride"),
+            ("CHERNOBYL| Le Documentaire", "CHERNOBYL| Le Documentaire"),
+            # the orphan leading "|" is tidied, the words are kept
+            ("|Love, Death & Robots| Volume 3", "Love, Death & Robots| Volume 3"),
+            ("Foo Fighters _bar", "Foo Fighters _bar"),
+        ],
+    )
+    def test_upper_case_or_piped_real_titles_survive(self, raw, expected):
+        assert clean_title(raw)[0] == expected
+
+    @pytest.mark.parametrize(
+        "raw, expected",
+        [
+            ("TAMIL| Pattas", "Pattas"),
+            ("NETFLIX | Stranger Things", "Stranger Things"),
+            ("|FR| Les Visiteurs", "Les Visiteurs"),
+            ("| VOSTFR | Demon Slayer", "Demon Slayer"),
+            ("Les Visiteurs |VF|", "Les Visiteurs"),
+            ("Les Visiteurs _VOSTFR", "Les Visiteurs"),
+        ],
+    )
+    def test_panel_markers_still_stripped(self, raw, expected):
+        assert clean_title(raw)[0] == expected

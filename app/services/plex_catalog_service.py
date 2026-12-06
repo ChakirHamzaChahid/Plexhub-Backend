@@ -26,6 +26,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.database import PlexMediaItem, PlexServer, PlexSyncStatus
 from app.utils.server_id import build_plex_server_id, parse_plex_server_id
+from app.utils.unification import unification_id_filter_clause
 
 
 # --- Dataclasses (template-friendly; mappable to the Pydantic schemas in
@@ -166,6 +167,10 @@ async def list_unified(
     offset: int,
     genre: str | None = None,
     server_id: str | None = None,
+    *,
+    id_filter: str | None = None,
+    year: int | None = None,
+    added_since_ms: int | None = None,
 ) -> tuple[list[PlexUnifiedItem], int]:
     """Paginated, deduplicated browse list for *media_type* ('movie'|'show').
 
@@ -212,6 +217,13 @@ async def list_unified(
         )
     if server_id:
         base_filters.append(PlexMediaItem.server_id == server_id)
+    # Unified-screen filters, applied HERE (SQL) so they act before the
+    # caller's per-source cap rather than on an already-truncated window.
+    id_clause = unification_id_filter_clause(PlexMediaItem.unification_id, id_filter)
+    if id_clause is not None:
+        base_filters.append(id_clause)
+    if year is not None:
+        base_filters.append(PlexMediaItem.year == year)
 
     max_added = func.max(PlexMediaItem.added_at)
     group_query = (
@@ -223,6 +235,9 @@ async def list_unified(
         .where(*base_filters)
         .group_by(PlexMediaItem.unification_id)
     )
+    if added_since_ms is not None:
+        # Group-level: a title counts as recent when ANY member is.
+        group_query = group_query.having(max_added >= added_since_ms)
 
     total = (await db.execute(
         select(func.count()).select_from(group_query.subquery())

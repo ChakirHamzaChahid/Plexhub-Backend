@@ -37,6 +37,7 @@ from app.services import jellyfin_catalog_service, plex_catalog_service
 from app.services.aggregation_service import canonical_title_year
 from app.services.media_service import media_service
 from app.utils.time import now_ms
+from app.utils.unification import unification_id_matches
 
 # Per-source ceiling for the in-memory merge (declared in config.py). Beyond
 # this, a source's window is truncated and `truncated=True` is surfaced (never
@@ -118,14 +119,23 @@ async def list_unified(
     source had more than ``cap`` groups (so the operator knows to narrow the
     search/genre).
     """
+    # Every filter is pushed INTO the per-source queries so it acts BEFORE the
+    # per-source `cap` (filtering a truncated window used to hide matches that
+    # sat beyond the first `cap` groups of a source — and report them as gone).
+    added_since_ms = now_ms() - days * 86_400_000 if days is not None and days > 0 else None
+    source_filters = dict(id_filter=id_filter, year=year, added_since_ms=added_since_ms)
+
     x_groups, x_total = await media_service.get_unified_list(
         db, media_type=media_type, limit=cap, offset=0, search=search, genre=genre,
+        **source_filters,
     )
     p_items, p_total = await plex_catalog_service.list_unified(
         db, media_type, search, cap, 0, genre=genre, server_id=plex_server_id or None,
+        **source_filters,
     )
     j_items, j_total = await jellyfin_catalog_service.list_unified(
         db, media_type, search, cap, 0, genre=genre, server_id=jellyfin_server_id or None,
+        **source_filters,
     )
 
     merged: dict[str, UnifiedCard] = {}
@@ -169,22 +179,16 @@ async def list_unified(
             added_at=it.added_at,
         )
     cards = list(merged.values())
+    # Same filters again over the merged cards: a no-op for what the sources
+    # already filtered, kept as the single place that defines card semantics.
     if plex_server_id:
         cards = [c for c in cards if ORIGIN_PLEX in c.origins]
     if jellyfin_server_id:
         cards = [c for c in cards if ORIGIN_JELLYFIN in c.origins]
-    if id_filter == "has_id":
-        cards = [c for c in cards if c.unification_id.startswith(("imdb://", "tmdb://"))]
-    elif id_filter == "imdb":
-        cards = [c for c in cards if c.unification_id.startswith("imdb://")]
-    elif id_filter == "tmdb":
-        cards = [c for c in cards if c.unification_id.startswith("tmdb://")]
-    elif id_filter == "none":
-        cards = [c for c in cards if not c.unification_id.startswith(("imdb://", "tmdb://"))]
+    cards = [c for c in cards if unification_id_matches(c.unification_id, id_filter)]
 
-    if days is not None and days > 0:
-        cutoff_ms = now_ms() - days * 86_400_000
-        cards = [c for c in cards if c.added_at is not None and c.added_at >= cutoff_ms]
+    if added_since_ms is not None:
+        cards = [c for c in cards if c.added_at is not None and c.added_at >= added_since_ms]
     if year is not None:
         cards = [c for c in cards if c.year == year]
 
@@ -198,5 +202,13 @@ async def list_unified(
         cards.sort(key=lambda c: ((c.title or "").casefold(), c.unification_id))
 
     total = len(cards)
-    truncated = x_total > cap or p_total > cap or j_total > cap
+    if plex_server_id or jellyfin_server_id:
+        # Cards are restricted to the filtered origin(s): only THEIR windows
+        # decide whether a matching title could be missing. A truncated Xtream
+        # window can only drop an origin badge, never a card.
+        truncated = bool(
+            (plex_server_id and p_total > cap) or (jellyfin_server_id and j_total > cap)
+        )
+    else:
+        truncated = x_total > cap or p_total > cap or j_total > cap
     return cards[offset:offset + limit], total, truncated

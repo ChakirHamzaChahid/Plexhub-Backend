@@ -55,6 +55,7 @@ from app.services.download_service import (
     EnqueueResult,
     compute_dest_path,
     find_non_terminal_job,
+    resolve_series_target_library,
     resolve_target_library,
 )
 from app.utils.db_retry import run_with_retry
@@ -92,16 +93,15 @@ def _ext_for(item: PlexMediaItem) -> str:
 
 def _build_episode_job(
     batch_id: str, ep: PlexMediaItem, show_title: str, unification_id: Optional[str],
-    *, target_library: Optional[str] = None,
+    *, library: str,
 ) -> DownloadJob:
-    eff_lib = resolve_target_library(
-        "episode", target_library=target_library,
-        genres=ep.genres,
-    )
+    """`library` is the SERIES-level root resolved once per batch by
+    `resolve_series_target_library` — never re-derived from `ep.genres`, so
+    one show can't be split between Series/ and Anime/."""
     dest_path = compute_dest_path(
         media_type="episode", title=show_title, year=None,
         season=ep.parent_index, episode=ep.index, ext=_ext_for(ep),
-        target_library=eff_lib,
+        target_library=library,
     )
     return DownloadJob(
         id=uuid.uuid4().hex,
@@ -136,12 +136,19 @@ async def _persist_batch_and_jobs(
     show_title_for: Callable[[PlexMediaItem], Optional[str]],
     op: str,
     target_library: Optional[str] = None,
+    show_genres: Optional[list[Optional[str]]] = None,
 ) -> EnqueueResult:
     """Create one `DownloadBatch` + one `DownloadJob` per episode (deduped
     against any existing non-terminal job for the same (server_id,
     rating_key)). Shared by the series_all/seasons/episodes scopes — they
     differ only in how `episodes`/`batch_title`/`show_title_for` were
-    resolved by the caller."""
+    resolved by the caller. The target library is resolved ONCE here from the
+    series-level metadata (`show_genres` + every show row of
+    `unification_id`) and reused for every episode job."""
+    library = await resolve_series_target_library(
+        db, target_library=target_library, unification_id=unification_id,
+        show_genres=show_genres,
+    )
     batch = DownloadBatch(
         id=uuid.uuid4().hex,
         media_type=media_type or "show",
@@ -165,7 +172,7 @@ async def _persist_batch_and_jobs(
 
         show_title = show_title_for(ep) or "Unknown"
         job = _build_episode_job(
-            batch.id, ep, show_title, unification_id, target_library=target_library,
+            batch.id, ep, show_title, unification_id, library=library,
         )
         db.add(job)
         jobs.append(job)
@@ -272,6 +279,7 @@ async def _enqueue_series_all(
         show_title_for=lambda _ep: show_title,
         op="enqueue_plex_series_all",
         target_library=target_library,
+        show_genres=[show.genres],
     )
 
 
@@ -284,6 +292,7 @@ async def _enqueue_seasons(
         return EnqueueResult(jobs=[], batch_id=None, error="aucune sélection")
 
     show_title_cache: dict[tuple[str, str], Optional[str]] = {}
+    show_genres: list[Optional[str]] = []
     episodes: list[PlexMediaItem] = []
     seen_ep_pk: set[tuple[str, str]] = set()
 
@@ -292,6 +301,8 @@ async def _enqueue_seasons(
         if cache_key not in show_title_cache:
             show = await _load_plex_item(db, srv, show_rk, expected_type="show")
             show_title_cache[cache_key] = show.title if show is not None else None
+            if show is not None:
+                show_genres.append(show.genres)
 
         rows = list((await db.execute(
             select(PlexMediaItem).where(
@@ -327,6 +338,7 @@ async def _enqueue_seasons(
         show_title_for=_show_title_for,
         op="enqueue_plex_seasons",
         target_library=target_library,
+        show_genres=show_genres,
     )
 
 
@@ -339,6 +351,7 @@ async def _enqueue_episodes(
         return EnqueueResult(jobs=[], batch_id=None, error="aucune sélection")
 
     show_title_cache: dict[tuple[str, str], Optional[str]] = {}
+    show_genres: list[Optional[str]] = []
     episodes: list[PlexMediaItem] = []
     seen_ep_pk: set[tuple[str, str]] = set()
 
@@ -358,6 +371,8 @@ async def _enqueue_episodes(
                 db, ep.server_id, ep.grandparent_rating_key, expected_type="show",
             )
             show_title_cache[show_key] = show.title if show is not None else None
+            if show is not None:
+                show_genres.append(show.genres)
 
     if not episodes:
         return EnqueueResult(jobs=[], batch_id=None, error="aucun épisode disponible")
@@ -377,6 +392,7 @@ async def _enqueue_episodes(
         show_title_for=_show_title_for,
         op="enqueue_plex_episodes",
         target_library=target_library,
+        show_genres=show_genres,
     )
 
 

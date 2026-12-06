@@ -117,18 +117,57 @@ _SPACE_PREFIX_RE = re.compile(
 # the closed token list makes it safe.
 _CAPS_PREFIX_RE = re.compile(r"^\s*[A-Z]{2,4}\s*[-|]\s+")
 # Uppercase language/section prefix with pipe, e.g. "TAMIL| Pattas", "MALAYALAM| ...".
-_LONG_PIPE_PREFIX_RE = re.compile(r"^\s*[A-Z]{2,14}\s*\|\s*")
+#
+# CLOSED list on purpose. The former generic `[A-Z]{2,14}\|` ate the first
+# word of any upper-case title written with a pipe ("SHERLOCK | The
+# Abominable Bride" became "The Abominable Bride", "CHERNOBYL | ..." lost
+# its name), and the fixed-point loop in `clean_title` then kept going.
+# Only panel section markers that never open a real title are stripped;
+# 2-4 letter codes are still covered by `_CAPS_PREFIX_RE` (unchanged).
+_LONG_PIPE_PREFIX_TOKENS = (
+    # languages / regions used as panel sections
+    "TAMIL", "MALAYALAM", "TELUGU", "HINDI", "KANNADA", "BENGALI", "PUNJABI",
+    "MARATHI", "URDU", "ARABIC", "ARABE", "TURKISH", "TURC", "PERSIAN",
+    "KURDISH", "GERMAN", "SPANISH", "ITALIAN", "FRENCH", "FRANCAIS", "ENGLISH",
+    "PORTUGAL", "BRAZIL", "LATINO", "POLISH", "DUTCH", "RUSSIAN", "ALBANIA",
+    "KOREAN", "JAPAN", "CHINESE", "AFRICA", "NORDIC", "ROMANIA", "GREEK",
+    "VOSTFR", "TRUEFRENCH", "MULTI",
+    # providers / catalogue sections
+    "NETFLIX", "DISNEY", "AMAZON", "PRIME", "APPLE", "CANAL", "STARZ",
+    "SHOWTIME", "PARAMOUNT", "PEACOCK",
+)
+_LONG_PIPE_PREFIX_RE = re.compile(
+    r"^\s*(?:" + "|".join(sorted(_LONG_PIPE_PREFIX_TOKENS, key=len, reverse=True))
+    + r")\s*\|\s*"
+)
 # Trailing language/pack markers like "Title |FR|", "Title _FR", "Title - FR".
+# The piped marker must be a single short token ("|FR|", "|VOSTFR|"); the
+# underscored one must be a known language token — "Foo _bar" is not a tag.
 _TRAILING_LANG_TAG_RE = re.compile(
-    r"(?:\s*\|[^|]{1,12}\|\s*|\s+_[A-Z]{2,4}\s*|\s+-\s*(?:FR|EN|VF|VOSTFR|MULTI)\s*)$",
+    r"(?:\s*\|\s*[A-Za-z0-9+]{1,8}\s*\|\s*"
+    r"|\s+_(?:" + "|".join(_LANG_PREFIX_TOKENS) + r")\s*"
+    r"|\s+-\s*(?:FR|EN|VF|VOSTFR|MULTI)\s*)$",
     re.IGNORECASE,
 )
-# French box-set / pack suffix ("intégrales des saisons", "INTEGRALE VOF 576p Opu", ...)
-_INTEGRALE_SUFFIX_RE = re.compile(
-    r"(?<=\S)\s+(?:l['’]\s*)?(?:int[ée]grales?|int[ée]gral|integral)\b.*$",
+# French box-set / pack marker ("intégrales des saisons", "INTEGRALE VOF 576p
+# Opu", "L'intégrale de la série", ...). Only the FRENCH forms (accented, or
+# ending in -e): the English "integral" opens real titles ("The Integral
+# Trees"). The marker is only removed — with its tail — when that tail is
+# pack/release noise (see `_strip_integrale_suffix`), never `.*$` blindly:
+# "Calcul intégral pour les nuls" must keep every word.
+_INTEGRALE_MARKER_RE = re.compile(
+    r"(?<=\S)\s+(?:l['’]\s*)?int(?:égrales?|égral|egrales?)\b",
     re.IGNORECASE,
 )
-_LEADING_PIPE_MARK_RE = re.compile(r"^\s*\|[^|]*\|\s*")
+# Words a pack tail may contain ("de la série", "des saisons", "saisons 1 à 7").
+_PACK_TAIL_WORDS = frozenset({
+    "de", "la", "le", "les", "des", "du", "d", "l", "et", "a", "en",
+    "serie", "series", "saison", "saisons", "season", "seasons", "s",
+    "complete", "completes", "complet", "complets", "coffret", "pack",
+    "episodes", "episode", "ep", "eps", "integrale", "integrales", "integral",
+})
+_TAIL_TOKEN_RE = re.compile(r"\w+")
+_LEADING_PIPE_MARK_RE = re.compile(r"^\s*\|\s*[A-Za-z0-9+&.\-]{1,10}\s*\|\s*")
 _LEADING_BRACKET_MARK_RE = re.compile(r"^\s*\[[^\]]*\]\s*")
 _YEAR_TOKEN_RE = re.compile(r"(?<!\d)(19|20)\d{2}(?!\d)")
 # Upper bound for a BARE 4-digit token to be read as a release year. Computed
@@ -138,6 +177,47 @@ _MAX_PLAUSIBLE_YEAR = _dt.date.today().year + 2
 _PARENS_YEAR_RE = re.compile(r"[(\[]\s*((?:19|20)\d{2})\s*[)\]]")
 _ANY_BRACKET_RE = re.compile(r"[\(\[\{][^\)\]\}]*[\)\]\}]")
 _ORPHAN_EDGE_RE = re.compile(r"^[\s\-|:._]+|[\s\-|:._]+$")
+
+
+def _fold(token: str) -> str:
+    decomposed = unicodedata.normalize("NFKD", token.casefold())
+    return "".join(c for c in decomposed if not unicodedata.combining(c))
+
+
+def _is_pack_tail(tail: str) -> bool:
+    """True when ``tail`` (text after an "intégrale" marker) is pack/release noise.
+
+    Every token must be a pack word ("de la série"), carry a digit ("160EP",
+    "576p"), be all-caps ("VOF", "MMCC"), or be a quality tag; a single final
+    release-group token ("Opu") is tolerated once a release token was seen.
+    Anything else is ordinary title text, and the marker stays.
+    """
+    tokens = _TAIL_TOKEN_RE.findall(tail)
+    saw_release = False
+    for i, tok in enumerate(tokens):
+        if _fold(tok) in _PACK_TAIL_WORDS:
+            continue
+        if any(c.isdigit() for c in tok) or (len(tok) >= 2 and tok.isupper()) \
+                or _QUALITY_RE.fullmatch(tok):
+            saw_release = True
+            continue
+        if i == len(tokens) - 1 and saw_release:
+            continue
+        return False
+    return True
+
+
+def _strip_integrale_suffix(title: str) -> str:
+    """Drop a French "intégrale" pack marker and its noise tail, nothing else."""
+    for m in _INTEGRALE_MARKER_RE.finditer(title):
+        tail = title[m.end():]
+        if not tail.strip() and not _fold(m.group(0).strip()).endswith(("e", "es")):
+            # Bare masculine adjective at the end ("Le Ski intégral"): a title
+            # word, not the feminine pack noun ("Friends L'intégrale").
+            continue
+        if _is_pack_tail(tail):
+            return title[: m.start()]
+    return title
 
 
 def clean_title(raw: str) -> tuple[str, int | None]:
@@ -200,7 +280,7 @@ def clean_title(raw: str) -> tuple[str, int | None]:
 
     # 4) Quality/release/language tags anywhere, integrale pack suffixes, and
     #    trailing language markers, then re-strip prefixes the removed tag was shielding.
-    title = _INTEGRALE_SUFFIX_RE.sub("", title)
+    title = _strip_integrale_suffix(title)
     title = _TRAILING_LANG_TAG_RE.sub("", title)
     title = _QUALITY_RE.sub(" ", title)
     title = _strip_prefixes(title.strip())

@@ -28,10 +28,11 @@ from app.services.download_service import (
     EnqueueResult,
     compute_dest_path,
     find_non_terminal_job,
+    resolve_series_target_library,
     resolve_target_library,
 )
 from app.services.jellyfin_api_service import JellyfinApiError
-from app.utils.db_retry import run_with_retry
+from app.utils.db_retry import run_with_retry, session_factory_for, write_with_retry
 from app.utils.server_id import is_jellyfin_server_id, parse_jellyfin_server_id
 from app.utils.time import now_ms
 
@@ -69,9 +70,10 @@ def _build_episode_job(
     show_title: str,
     unification_id: Optional[str],
     *,
-    target_library: Optional[str] = None,
+    library: str,
 ) -> DownloadJob:
-    eff_lib = resolve_target_library("episode", target_library=target_library, genres=ep.genres)
+    """`library` is the SERIES-level root resolved once per batch by
+    `resolve_series_target_library` — never re-derived from `ep.genres`."""
     dest_path = compute_dest_path(
         media_type="episode",
         title=show_title,
@@ -79,7 +81,7 @@ def _build_episode_job(
         season=ep.parent_index,
         episode=ep.index,
         ext=_ext_for(ep),
-        target_library=eff_lib,
+        target_library=library,
     )
     ts = now_ms()
     return DownloadJob(
@@ -115,46 +117,71 @@ async def _persist_batch_and_jobs(
     show_title_for: Callable[[JellyfinMediaItem], Optional[str]],
     op: str,
     target_library: Optional[str] = None,
+    show_genres: Optional[list[Optional[str]]] = None,
 ) -> EnqueueResult:
-    batch = DownloadBatch(
-        id=uuid.uuid4().hex,
-        media_type=media_type or "show",
-        unification_id=unification_id or None,
-        title=batch_title,
-        server_id=server_id,
-        rating_key=rating_key,
-        scope=scope,
-        total_jobs=0,
-        created_at=now_ms(),
-    )
-    db.add(batch)
+    """One `DownloadBatch` + one deduped `DownloadJob` per episode.
 
-    jobs: list[DownloadJob] = []
-    new_job_count = 0
+    Reads (dedup, library resolution) go through the request session `db`;
+    the INSERTs go through `write_with_retry` — a FRESH session per attempt
+    (pitfall 8: a same-session retry after a lock is a no-op or worse). The
+    work closure rebuilds every ORM object from scratch, so it is replayable.
+    The target library is resolved ONCE from series-level metadata.
+    """
+    library = await resolve_series_target_library(
+        db, target_library=target_library, unification_id=unification_id,
+        show_genres=show_genres,
+    )
+    batch_id = uuid.uuid4().hex
+
+    # Ordered plan: an existing non-terminal job is reused as-is, a new one
+    # is described as (episode, show_title) and materialized inside `_work`.
+    plan: list[tuple[Optional[DownloadJob], Optional[tuple[JellyfinMediaItem, str]]]] = []
+    seen_pk: set[tuple[str, str]] = set()
     for ep in episodes:
+        # Nothing is flushed before `_work`, so autoflush can no longer dedup
+        # a repeated pick against its own pending job: dedup explicitly.
+        pk = (ep.server_id, ep.rating_key)
+        if pk in seen_pk:
+            continue
+        seen_pk.add(pk)
         existing = await find_non_terminal_job(db, ep.server_id, ep.rating_key)
         if existing is not None:
-            jobs.append(existing)
+            plan.append((existing, None))
             continue
-        show_title = show_title_for(ep) or "Unknown"
-        job = _build_episode_job(
-            batch.id, ep, show_title, unification_id, target_library=target_library,
-        )
-        db.add(job)
-        jobs.append(job)
-        new_job_count += 1
+        plan.append((None, (ep, show_title_for(ep) or "Unknown")))
+    new_specs = [spec for _, spec in plan if spec is not None]
 
-    batch.total_jobs = new_job_count
+    async def _work(s: AsyncSession) -> list[DownloadJob]:
+        s.add(DownloadBatch(
+            id=batch_id,
+            media_type=media_type or "show",
+            unification_id=unification_id or None,
+            title=batch_title,
+            server_id=server_id,
+            rating_key=rating_key,
+            scope=scope,
+            total_jobs=len(new_specs),
+            created_at=now_ms(),
+        ))
+        new_jobs = [
+            _build_episode_job(batch_id, ep, show_title, unification_id, library=library)
+            for ep, show_title in new_specs
+        ]
+        s.add_all(new_jobs)
+        await s.commit()
+        return new_jobs
 
-    async def _commit() -> None:
-        await db.commit()
-
-    await run_with_retry(_commit, op=op)
+    created = iter(await write_with_retry(
+        _work, session_factory=session_factory_for(db), op=op,
+    ))
+    jobs: list[DownloadJob] = [
+        existing if existing is not None else next(created) for existing, _ in plan
+    ]
     logger.info(
         "Jellyfin download enqueued: batch=%s title=%r jobs=%d (new=%d)",
-        batch.id, batch.title, len(jobs), new_job_count,
+        batch_id, batch_title, len(jobs), len(new_specs),
     )
-    return EnqueueResult(jobs=jobs, batch_id=batch.id, error=None)
+    return EnqueueResult(jobs=jobs, batch_id=batch_id, error=None)
 
 
 async def enqueue_jellyfin_selection(
@@ -192,27 +219,38 @@ async def enqueue_jellyfin_selection(
             ext=_ext_for(item),
             target_library=eff_lib,
         )
-        ts = now_ms()
-        job = DownloadJob(
-            id=uuid.uuid4().hex,
-            batch_id=None,
-            server_id=server_id,
-            rating_key=rating_key,
-            media_type="movie",
-            unification_id=unification_id or item.unification_id or None,
-            title=item.title,
-            season=None,
-            episode=None,
-            dest_path=dest_path,
-            state="queued",
-            bytes_total=None,
-            bytes_done=0,
-            attempts=0,
-            created_at=ts,
-            updated_at=ts,
+        job_id = uuid.uuid4().hex
+        job_unif = unification_id or item.unification_id or None
+        job_title = item.title
+
+        async def _work_movie(s: AsyncSession) -> DownloadJob:
+            # Replayable: a brand-new ORM object on every (fresh-session) attempt.
+            ts = now_ms()
+            job = DownloadJob(
+                id=job_id,
+                batch_id=None,
+                server_id=server_id,
+                rating_key=rating_key,
+                media_type="movie",
+                unification_id=job_unif,
+                title=job_title,
+                season=None,
+                episode=None,
+                dest_path=dest_path,
+                state="queued",
+                bytes_total=None,
+                bytes_done=0,
+                attempts=0,
+                created_at=ts,
+                updated_at=ts,
+            )
+            s.add(job)
+            await s.commit()
+            return job
+
+        job = await write_with_retry(
+            _work_movie, session_factory=session_factory_for(db), op="enqueue_jellyfin_movie",
         )
-        db.add(job)
-        await run_with_retry(db.commit, op="enqueue_jellyfin_movie")
         return EnqueueResult(jobs=[job], batch_id=None, error=None)
 
     if scope == "series_all":
@@ -252,6 +290,7 @@ async def enqueue_jellyfin_selection(
             show_title_for=lambda _ep: show.title,
             op="enqueue_jellyfin_series_all",
             target_library=target_library,
+            show_genres=[show.genres],
         )
 
     if scope == "seasons":
@@ -260,6 +299,7 @@ async def enqueue_jellyfin_selection(
             return EnqueueResult(jobs=[], batch_id=None, error="Aucune saison sélectionnée")
         episodes: list[JellyfinMediaItem] = []
         show_titles: dict[tuple[str, str], str] = {}
+        show_genres: list[Optional[str]] = []
         from app.services.jellyfin_catalog_service import episode_profile_id
 
         for pick in picks:
@@ -272,6 +312,8 @@ async def enqueue_jellyfin_selection(
             show = await db.get(JellyfinMediaItem, (srv_id, show_rk))
             if show is None or show.type != "show":
                 continue
+            if (srv_id, show_rk) not in show_titles:
+                show_genres.append(show.genres)
             show_titles[(srv_id, show_rk)] = show.title
             eps = (await db.execute(
                 select(JellyfinMediaItem).where(
@@ -313,6 +355,7 @@ async def enqueue_jellyfin_selection(
             show_title_for=lambda ep: show_titles.get((ep.server_id, ep.grandparent_rating_key or "")) or ep.series_title,
             op="enqueue_jellyfin_seasons",
             target_library=target_library,
+            show_genres=show_genres,
         )
 
     if scope == "episodes":
@@ -321,6 +364,7 @@ async def enqueue_jellyfin_selection(
             return EnqueueResult(jobs=[], batch_id=None, error="Aucun épisode sélectionné")
         episodes: list[JellyfinMediaItem] = []
         show_titles: dict[tuple[str, str], str] = {}
+        show_genres: list[Optional[str]] = []
         for srv_id, ep_rk in picks:
             if not is_jellyfin_server_id(srv_id):
                 continue
@@ -332,6 +376,7 @@ async def enqueue_jellyfin_selection(
                 show = await db.get(JellyfinMediaItem, (srv_id, ep.grandparent_rating_key))
                 if show is not None:
                     show_titles[(srv_id, ep.grandparent_rating_key)] = show.title
+                    show_genres.append(show.genres)
 
         if not episodes:
             return EnqueueResult(jobs=[], batch_id=None, error="Aucun épisode valide")
@@ -353,6 +398,7 @@ async def enqueue_jellyfin_selection(
             show_title_for=lambda ep: show_titles.get((ep.server_id, ep.grandparent_rating_key or "")) or ep.series_title,
             op="enqueue_jellyfin_episodes",
             target_library=target_library,
+            show_genres=show_genres,
         )
 
     return EnqueueResult(jobs=[], batch_id=None, error=f"scope invalide: {scope}")

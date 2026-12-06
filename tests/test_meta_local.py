@@ -1143,3 +1143,141 @@ async def test_jikan_timeout_is_short_and_not_retried(tmp_path, monkeypatch, res
         await meta_proxy_service.proxy_jikan(mal_id=1)
     assert route.call_count == 1
     monkeypatch.setattr(meta_proxy_service, "_jikan_down_until", 0.0)
+
+
+async def test_live_action_remakes_do_not_inherit_anime_ids_and_anime_resolve_tmdb_id(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    """Live-action remakes (One Piece 2023, Death Note 2017 movie) must NOT inherit
+    anime IDs from the 1999/2006 anime; and Japanese anime series must resolve their
+    tmdbId even when tmdb_exports stores a CJK original_title or primary_title."""
+    from app.services import meta_v2_v3_sync_service
+
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0388629\ttvSeries\tOne Piece\tOne Piece\t0\t1999\t\\N\t24\tAnimation,Action,Adventure",
+            "tt11737520\ttvSeries\tOne Piece\tOne Piece\t0\t2023\t\\N\t60\tAction,Adventure,Comedy",
+            "tt0877057\ttvSeries\tDeath Note\tDesu nôto\t0\t2006\t2007\t24\tAnimation,Crime,Drama",
+            "tt1241317\tmovie\tDeath Note\tDeath Note\t0\t2017\t\\N\t101\tAction,Crime,Drama",
+        ],
+    )
+    tmdb_tv_gz = _write_gz_lines(
+        tmp_path / "tv_series_ids.json.gz",
+        [
+            json.dumps({"id": 37854, "original_name": "ワンピース", "popularity": 200.0}),
+            json.dumps({"id": 13916, "original_name": "DEATH NOTE", "popularity": 150.0}),
+        ],
+    )
+    anime_json = tmp_path / "anime-offline.json"
+    anime_json.write_text(
+        json.dumps({
+            "data": [
+                {
+                    "title": "One Piece",
+                    "type": "TV",
+                    "animeSeason": {"year": 1999},
+                    "synonyms": ["ONE PIECE", "ワンピース"],
+                    "sources": [
+                        "https://myanimelist.net/anime/21",
+                        "https://anilist.co/anime/21",
+                    ],
+                },
+                {
+                    "title": "Death Note",
+                    "type": "TV",
+                    "animeSeason": {"year": 2006},
+                    "synonyms": ["Desu nôto", "デスノート"],
+                    "sources": [
+                        "https://myanimelist.net/anime/1535",
+                        "https://anilist.co/anime/1535",
+                    ],
+                },
+            ]
+        }),
+        encoding="utf-8",
+    )
+
+    assert meta_sync_service.import_imdb_basics_file(basics_gz) == 4
+    assert meta_sync_service.import_tmdb_export_file(tmdb_tv_gz, media_type="show") == 2
+    assert meta_v2_v3_sync_service.import_anime_offline_file(anime_json) == 2
+
+    r = await api_client.post(
+        "/api/meta/lookup",
+        headers={"X-API-Key": API_KEY},
+        json={
+            "items": [
+                {"title": "One Piece", "year": 2023, "type": "show"},
+                {"title": "Death Note", "year": 2017, "type": "movie"},
+                {"title": "One Piece", "year": 1999, "type": "show"},
+                {"title": "Death Note", "year": 2006, "type": "show"},
+            ]
+        },
+    )
+    assert r.status_code == 200
+    res = r.json()["results"]
+
+    # Live-action remakes: NO anime IDs
+    assert res[0]["imdbId"] == "tt11737520"
+    assert res[0]["malId"] is None and res[0]["anilistId"] is None
+
+    assert res[1]["imdbId"] == "tt1241317"
+    assert res[1]["malId"] is None and res[1]["anilistId"] is None
+
+    # Original anime: anime IDs AND tmdbId resolved via JP aka / primary_title
+    assert res[2]["imdbId"] == "tt0388629"
+    assert res[2]["malId"] == 21 and res[2]["anilistId"] == 21
+    assert res[2]["tmdbId"] == 37854
+
+    assert res[3]["imdbId"] == "tt0877057"
+    assert res[3]["malId"] == 1535 and res[3]["anilistId"] == 1535
+    assert res[3]["tmdbId"] == 13916
+
+
+async def test_match_method_distinguishes_aka_fallback(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    """Localized/alternative title matches via imdb_akas must report aka_year / aka."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt1675434\tmovie\tThe Intouchables\tIntouchables\t0\t2011\t\\N\t112\tBiography,Comedy,Drama",
+            "tt0111161\tmovie\tThe Shawshank Redemption\tThe Shawshank Redemption\t0\t1994\t\\N\t142\tDrama",
+        ],
+    )
+    akas_gz = _write_gz_lines(
+        tmp_path / "title.akas.tsv.gz",
+        [
+            "titleId\tordering\ttitle\tregion\tlanguage\ttypes\tattributes\tisOriginalTitle",
+            "tt0111161\t1\tLes Évadés\tFR\tfra\t\\N\t\\N\t0",
+        ],
+    )
+    assert meta_sync_service.import_imdb_basics_file(basics_gz) == 2
+    assert meta_sync_service.import_imdb_akas_file(akas_gz) == 1
+
+    r = await api_client.post(
+        "/api/meta/lookup",
+        headers={"X-API-Key": API_KEY},
+        json={
+            "items": [
+                {"title": "Les Évadés", "year": 1994, "type": "movie"},
+                {"title": "Les Évadés", "type": "movie"},
+                {"title": "The Shawshank Redemption", "year": 1994, "type": "movie"},
+            ]
+        },
+    )
+    assert r.status_code == 200
+    res = r.json()["results"]
+    assert res[0]["imdbId"] == "tt0111161" and res[0]["matchMethod"] == "aka_year"
+    assert res[1]["imdbId"] == "tt0111161" and res[1]["matchMethod"] == "aka"
+    assert res[2]["imdbId"] == "tt0111161" and res[2]["matchMethod"] == "title_year"

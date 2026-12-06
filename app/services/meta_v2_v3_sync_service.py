@@ -340,10 +340,16 @@ def import_anime_offline_file(json_path: Path) -> int:
         seen_syns = {norm}
         for syn in entry.get("synonyms") or []:
             if isinstance(syn, str):
-                sn = normalize_meta_title(syn)
-                if sn and sn not in seen_syns:
-                    seen_syns.add(sn)
-                    syn_rows.append((sn, next_id))
+                raw_syn = syn.strip()
+                if not raw_syn:
+                    continue
+                sn = normalize_meta_title(raw_syn)
+                # Keep non-ASCII/CJK synonyms raw (e.g. 'ワンピース', '進撃の巨人') so
+                # lookup can bridge anime_entries -> tmdb_exports(original_title).
+                key = sn if sn else raw_syn
+                if key not in seen_syns:
+                    seen_syns.add(key)
+                    syn_rows.append((key, next_id))
         next_id += 1
 
     conn = open_meta_connection()

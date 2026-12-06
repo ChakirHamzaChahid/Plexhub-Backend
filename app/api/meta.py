@@ -118,9 +118,10 @@ class MetaLookupRequest(BaseModel):
 class MetaLookupItemOut(BaseModel):
     index: int
     matched: bool
-    # "id" (resolved from the imdbId/tmdbId sent), "title_year", "title", or
-    # null when nothing matched. A title-only match is the weakest signal.
-    matchMethod: Optional[Literal["id", "title_year", "title"]] = None
+    # "id" (resolved from the imdbId/tmdbId sent), "title_year", "title",
+    # "aka_year" / "aka" (matched via localized/alternative IMDb title), or
+    # null when nothing matched. A title-only or aka-only match is the weakest signal.
+    matchMethod: Optional[Literal["id", "title_year", "title", "aka_year", "aka"]] = None
     imdbId: Optional[str] = None
     tmdbId: Optional[int] = None
     tvdbId: Optional[int] = None

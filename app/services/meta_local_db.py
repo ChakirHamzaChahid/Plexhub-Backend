@@ -123,6 +123,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             PRIMARY KEY (media_type, tmdb_id)
         );
         CREATE INDEX IF NOT EXISTS ix_tmdb_norm_title ON tmdb_exports (media_type, norm_title);
+        CREATE INDEX IF NOT EXISTS ix_tmdb_orig_title ON tmdb_exports (media_type, original_title);
 
         CREATE TABLE IF NOT EXISTS meta_source_status (
             source TEXT PRIMARY KEY,
@@ -178,6 +179,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             anime_id INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS ix_anime_syn_norm ON anime_synonyms (norm_title);
+        CREATE INDEX IF NOT EXISTS ix_anime_syn_id ON anime_synonyms (anime_id);
 
         -- Backend v3: TVmaze full show index
         CREATE TABLE IF NOT EXISTS tvmaze_shows (

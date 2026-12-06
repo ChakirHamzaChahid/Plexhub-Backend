@@ -46,15 +46,16 @@ def _lookup_imdb_row(
     norm_title: str,
     year: Optional[int],
     media_type: Optional[str],
-) -> Optional[sqlite3.Row]:
+) -> tuple[Optional[sqlite3.Row], bool]:
     if imdb_id:
-        return conn.execute(
+        row = conn.execute(
             "SELECT * FROM imdb_titles WHERE tconst = ?",
             (imdb_id,),
         ).fetchone()
+        return row, False
 
     if not norm_title:
-        return None
+        return None, False
 
     types = _imdb_types_for(media_type)
     placeholders = ",".join("?" for _ in types)
@@ -67,7 +68,7 @@ def _lookup_imdb_row(
             (norm_title, year, *types),
         ).fetchone()
         if row is not None:
-            return row
+            return row, False
         row = conn.execute(
             f"SELECT * FROM imdb_titles "
             f"WHERE norm_title = ? AND start_year BETWEEN ? AND ? AND title_type IN ({placeholders}) "
@@ -75,7 +76,7 @@ def _lookup_imdb_row(
             (norm_title, year - 1, year + 1, *types, year),
         ).fetchone()
         if row is not None:
-            return row
+            return row, False
     else:
         row = conn.execute(
             f"SELECT * FROM imdb_titles "
@@ -84,7 +85,7 @@ def _lookup_imdb_row(
             (norm_title, *types),
         ).fetchone()
         if row is not None:
-            return row
+            return row, False
 
     # Fallback: localized / alternative title in `imdb_akas` (e.g. French title)
     aka_rows = conn.execute(
@@ -92,7 +93,7 @@ def _lookup_imdb_row(
         (norm_title,),
     ).fetchall()
     if not aka_rows:
-        return None
+        return None, False
     aka_ids = [r["title_id"] for r in aka_rows]
     id_ph = ",".join("?" for _ in aka_ids)
     if year is not None:
@@ -103,12 +104,35 @@ def _lookup_imdb_row(
             (*aka_ids, year - 1, year + 1, *types, year),
         ).fetchone()
         if row is not None:
-            return row
-    return conn.execute(
+            return row, True
+    row = conn.execute(
         f"SELECT * FROM imdb_titles "
         f"WHERE tconst IN ({id_ph}) AND title_type IN ({placeholders}) "
         f"ORDER BY COALESCE(votes, -1) DESC LIMIT 1",
         (*aka_ids, *types),
+    ).fetchone()
+    return row, (row is not None)
+
+
+def _lookup_tmdb_by_orig_titles(
+    conn: sqlite3.Connection,
+    *,
+    orig_titles: list[str],
+    media_type: Optional[str],
+) -> Optional[sqlite3.Row]:
+    """Exact match against `tmdb_exports.original_title` for CJK / non-ASCII titles
+    whose ASCII `norm_title` is empty (e.g. 'ワンピース', '進撃の巨人')."""
+    cleaned = list(dict.fromkeys(t.strip() for t in orig_titles if isinstance(t, str) and t.strip()))
+    if not cleaned:
+        return None
+    types = (media_type,) if media_type in ("movie", "show") else ("movie", "show")
+    t_ph = ",".join("?" for _ in types)
+    o_ph = ",".join("?" for _ in cleaned)
+    return conn.execute(
+        f"SELECT * FROM tmdb_exports "
+        f"WHERE media_type IN ({t_ph}) AND original_title IN ({o_ph}) "
+        f"ORDER BY COALESCE(popularity, -1) DESC LIMIT 1",
+        (*types, *cleaned),
     ).fetchone()
 
 
@@ -188,42 +212,57 @@ def _lookup_tvmaze_row(
     ).fetchone()
 
 
+_MOVIE_ANIME_TYPES = ("MOVIE", "OVA")
+_SHOW_ANIME_TYPES = ("TV", "ONA")
+
+
+def _anime_types_for(media_type: Optional[str]) -> Optional[tuple[str, ...]]:
+    if media_type == "movie":
+        return _MOVIE_ANIME_TYPES
+    if media_type == "show":
+        return _SHOW_ANIME_TYPES
+    return None
+
+
 def _lookup_anime_row(
     conn: sqlite3.Connection,
     *,
     norm_title: str,
     year: Optional[int],
+    media_type: Optional[str] = None,
 ) -> Optional[sqlite3.Row]:
     if not norm_title:
         return None
+
+    atypes = _anime_types_for(media_type)
+    type_clause = f" AND anime_type IN ({','.join('?' for _ in atypes)})" if atypes else ""
+    type_params: tuple = atypes if atypes else ()
+
     if year is not None:
+        # Strict year (+/-1) match: prevents live-action remakes (One Piece 2023,
+        # Death Note 2017) from inheriting the 1999/2006 anime's MAL/AniList IDs.
         row = conn.execute(
-            "SELECT * FROM anime_entries WHERE norm_title = ? AND year BETWEEN ? AND ? LIMIT 1",
-            (norm_title, year - 1, year + 1),
+            f"SELECT * FROM anime_entries WHERE norm_title = ? AND year BETWEEN ? AND ?{type_clause} LIMIT 1",
+            (norm_title, year - 1, year + 1, *type_params),
         ).fetchone()
         if row is not None:
             return row
-    row = conn.execute(
-        "SELECT * FROM anime_entries WHERE norm_title = ? LIMIT 1",
-        (norm_title,),
-    ).fetchone()
-    if row is not None:
-        return row
+        try:
+            a_type_clause = f" AND a.anime_type IN ({','.join('?' for _ in atypes)})" if atypes else ""
+            return conn.execute(
+                f"SELECT a.* FROM anime_synonyms s "
+                f"JOIN anime_entries a ON a.id = s.anime_id "
+                f"WHERE s.norm_title = ? AND a.year BETWEEN ? AND ?{a_type_clause} LIMIT 1",
+                (norm_title, year - 1, year + 1, *type_params),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return None
 
-    # Fallback: anime_synonyms (English / localized / short titles). Synonyms
-    # are short and generic ("DUNE", "MONSTER"), so they only count with a
-    # year that agrees (+/-1): a synonym alone never makes a title an anime.
-    if year is None:
-        return None
-    try:
-        return conn.execute(
-            "SELECT a.* FROM anime_synonyms s "
-            "JOIN anime_entries a ON a.id = s.anime_id "
-            "WHERE s.norm_title = ? AND a.year BETWEEN ? AND ? LIMIT 1",
-            (norm_title, year - 1, year + 1),
-        ).fetchone()
-    except sqlite3.OperationalError:
-        return None
+    # No year known: direct anime_entries match only (never generic synonyms).
+    return conn.execute(
+        f"SELECT * FROM anime_entries WHERE norm_title = ?{type_clause} LIMIT 1",
+        (norm_title, *type_params),
+    ).fetchone()
 
 
 _ANIME_GENRE_TOKENS = ("animation", "anime")
@@ -252,7 +291,7 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
             year = item.get("year")
             norm_title = normalize_meta_title(title)
 
-            imdb_row = _lookup_imdb_row(
+            imdb_row, imdb_via_aka = _lookup_imdb_row(
                 conn,
                 imdb_id=imdb_id,
                 norm_title=norm_title,
@@ -274,6 +313,19 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 norm_title=tmdb_norm,
                 media_type=media_type,
             )
+            # Fallback 1: IMDb primary_title (e.g. Death Note where original_title='Desu nôto')
+            tmdb_from_primary_fallback = False
+            if tmdb_row is None and tmdb_id is None and imdb_row is not None:
+                prim_norm = normalize_meta_title(imdb_row["primary_title"])
+                if prim_norm and prim_norm != tmdb_norm:
+                    tmdb_row = _lookup_tmdb_row(
+                        conn,
+                        tmdb_id=None,
+                        norm_title=prim_norm,
+                        media_type=media_type,
+                    )
+                    if tmdb_row is not None:
+                        tmdb_from_primary_fallback = True
 
             # Check tmdb_details early so a tmdbId-only lookup can also resolve imdb_id
             # and back-fill IMDb rating/votes/year/localizedTitle!
@@ -293,7 +345,7 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 )
                 discovered_year = detail_row["release_year"] if detail_row is not None else year
                 if discovered_imdb or discovered_title:
-                    imdb_row = _lookup_imdb_row(
+                    imdb_row, imdb_via_aka = _lookup_imdb_row(
                         conn,
                         imdb_id=discovered_imdb,
                         norm_title=discovered_title,
@@ -439,6 +491,7 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 conn,
                 norm_title=norm_title or tmdb_norm,
                 year=res_year or year,
+                media_type=media_type,
             )
             if anime_row is None and not anime_ruled_out and imdb_row is not None:
                 alt_norm = normalize_meta_title(imdb_row["original_title"] or imdb_row["primary_title"])
@@ -447,6 +500,7 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         conn,
                         norm_title=alt_norm,
                         year=res_year or year,
+                        media_type=media_type,
                     )
             mal_id = anilist_id = kitsu_id = anidb_id = None
             if anime_row is not None:
@@ -462,12 +516,43 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 if anime_row["anidb_id"] is not None:
                     anidb_id = int(anime_row["anidb_id"])
                     sources["anidbId"] = "anime_offline"
+                # Fallback for tmdbId: Japanese anime in tmdb_exports often have a CJK
+                # original_title (e.g. 'ワンピース', '進撃の巨人') whose ASCII norm_title is
+                # empty. Bridge via raw CJK synonyms stored in anime_synonyms. Also prefer
+                # a CJK anime match over a generic ASCII primary_title fallback (e.g.
+                # One Piece 1999 'ワンピース' -> 37854 instead of Netflix live-action 111110).
+                if (res_tmdb is None or tmdb_from_primary_fallback) and tmdb_id is None:
+                    try:
+                        anime_syns = [
+                            r["norm_title"]
+                            for r in conn.execute(
+                                "SELECT norm_title FROM anime_synonyms WHERE anime_id = ? LIMIT 200",
+                                (anime_row["id"],),
+                            ).fetchall()
+                        ]
+                    except sqlite3.OperationalError:
+                        anime_syns = []
+                    # When overriding a primary_title fallback, only trust non-ASCII/CJK native titles
+                    # so we don't replace a valid ASCII match with an unrelated English synonym.
+                    if tmdb_from_primary_fallback:
+                        cands = [s for s in anime_syns if not s.isascii()]
+                    else:
+                        cands = ([anime_row["title"]] if anime_row["title"] else []) + anime_syns
+                    if cands:
+                        tmdb_anime_row = _lookup_tmdb_by_orig_titles(
+                            conn, orig_titles=cands, media_type=media_type,
+                        )
+                        if tmdb_anime_row is not None:
+                            res_tmdb = int(tmdb_anime_row["tmdb_id"])
+                            sources["tmdbId"] = "tmdb_export"
 
             matched = any(r is not None for r in (imdb_row, tmdb_row, detail_row, tvmaze_row, anime_row))
             if not matched:
                 match_method = None
             elif imdb_id or tmdb_id:
                 match_method = "id"
+            elif imdb_via_aka:
+                match_method = "aka_year" if year is not None else "aka"
             elif year is not None:
                 match_method = "title_year"
             else:

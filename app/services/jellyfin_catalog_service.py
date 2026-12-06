@@ -249,13 +249,35 @@ async def get_group(
     )
 
 
+async def show_episodes_missing(db: AsyncSession, unification_id: str) -> bool:
+    """Read-only: True if at least one Jellyfin show row of this group has no
+    locally synced episode yet (the UI then offers/auto-fires the POST lazy
+    episode sync)."""
+    show_rows = (await db.execute(
+        select(JellyfinMediaItem.server_id, JellyfinMediaItem.rating_key).where(
+            JellyfinMediaItem.type == "show",
+            JellyfinMediaItem.unification_id == unification_id,
+        )
+    )).all()
+    for srv_id, show_rk in show_rows:
+        hit = (await db.execute(
+            select(JellyfinMediaItem.rating_key).where(
+                JellyfinMediaItem.type == "episode",
+                JellyfinMediaItem.server_id == srv_id,
+                JellyfinMediaItem.grandparent_rating_key == show_rk,
+            ).limit(1)
+        )).scalar()
+        if hit is None:
+            return True
+    return False
+
+
 async def list_seasons_with_sources(
     db: AsyncSession,
     unification_id: str,
 ) -> list[JellyfinSeasonSources]:
-    from app.services.jellyfin_sync_service import ensure_show_episodes_synced
-
-    await ensure_show_episodes_synced(db, unification_id)
+    # Read-only: episodes are fetched lazily by the explicit POST
+    # `/admin/jellyfin-downloads/{uid}/sync-episodes` (never from a GET).
     show_rows = (await db.execute(
         select(JellyfinMediaItem.server_id, JellyfinMediaItem.rating_key).where(
             JellyfinMediaItem.type == "show",
@@ -332,9 +354,8 @@ async def list_episodes_with_sources(
     unification_id: str,
     season: int,
 ) -> list[JellyfinEpisodeSources]:
-    from app.services.jellyfin_sync_service import ensure_show_episodes_synced
-
-    await ensure_show_episodes_synced(db, unification_id)
+    # Read-only: episodes are fetched lazily by the explicit POST
+    # `/admin/jellyfin-downloads/{uid}/sync-episodes` (never from a GET).
     show_rows = (await db.execute(
         select(JellyfinMediaItem.server_id, JellyfinMediaItem.rating_key).where(
             JellyfinMediaItem.type == "show",

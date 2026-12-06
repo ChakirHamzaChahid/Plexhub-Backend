@@ -198,5 +198,5 @@ async def list_unified(
         cards.sort(key=lambda c: ((c.title or "").casefold(), c.unification_id))
 
     total = len(cards)
-    truncated = x_total > cap or p_total > cap or j_total > cap or j_total > cap
+    truncated = x_total > cap or p_total > cap or j_total > cap
     return cards[offset:offset + limit], total, truncated

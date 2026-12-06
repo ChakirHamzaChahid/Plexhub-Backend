@@ -216,13 +216,16 @@ async def admin_jellyfin_downloads_enqueue(
     )
 
 
-@router.get("/{media_type}/{unification_id:path}/versions", response_class=HTMLResponse)
-async def admin_jellyfin_downloads_versions(
+async def _render_versions(
     request: Request,
+    db: AsyncSession,
     media_type: str,
     unification_id: str,
-    db: AsyncSession = Depends(get_db),
-):
+    *,
+    episodes_sync_attempted: bool = False,
+) -> HTMLResponse:
+    """Read-only rendering of the versions fragment (shared by the GET and the
+    POST lazy-episode-sync handlers)."""
     if media_type not in ("movie", "show"):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="type inconnu")
     group = await jellyfin_catalog_service.get_group(db, media_type, unification_id)
@@ -231,6 +234,7 @@ async def admin_jellyfin_downloads_versions(
 
     sources = [_source_to_dict(s) for s in group.sources]
     seasons = []
+    episodes_missing = False
     if media_type == "show":
         raw_seasons = await jellyfin_catalog_service.list_seasons_with_sources(db, unification_id)
         for s in raw_seasons:
@@ -238,6 +242,7 @@ async def admin_jellyfin_downloads_versions(
                 "season": s.season,
                 "sources": [{**src, "size_h": _fmt_size(src.get("size_bytes"))} for src in s.sources],
             })
+        episodes_missing = await jellyfin_catalog_service.show_episodes_missing(db, unification_id)
 
     return templates.TemplateResponse(
         request,
@@ -249,7 +254,37 @@ async def admin_jellyfin_downloads_versions(
             "year": group.year,
             "sources": sources,
             "seasons": seasons,
+            "episodes_missing": episodes_missing,
+            "episodes_sync_attempted": episodes_sync_attempted,
         },
+    )
+
+
+@router.get("/{media_type}/{unification_id:path}/versions", response_class=HTMLResponse)
+async def admin_jellyfin_downloads_versions(
+    request: Request,
+    media_type: str,
+    unification_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Read-only: never touches the network nor writes the DB. Missing
+    episodes are fetched by the POST below (auto-fired by the fragment)."""
+    return await _render_versions(request, db, media_type, unification_id)
+
+
+@router.post("/{unification_id:path}/sync-episodes", response_class=HTMLResponse)
+async def admin_jellyfin_downloads_sync_episodes(
+    request: Request,
+    unification_id: str,
+    db: AsyncSession = Depends(get_db),
+):
+    """Explicit write path for the lazy per-show episode sync (CSRF-checked
+    POST). Bounded by `ensure_show_episodes_synced` (single-flight per show,
+    cooldown after an empty/failed attempt, network timeout), then re-renders
+    the versions fragment."""
+    await jellyfin_sync_service.ensure_show_episodes_synced(db, unification_id)
+    return await _render_versions(
+        request, db, "show", unification_id, episodes_sync_attempted=True,
     )
 
 

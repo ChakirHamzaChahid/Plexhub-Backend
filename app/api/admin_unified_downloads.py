@@ -45,7 +45,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.api.admin_downloads import _queue_context  # shared queue panel context
 from app.config import settings
 from app.db.database import get_db
-from app.services import jellyfin_catalog_service, jellyfin_sync_service, plex_catalog_service
+from app.services import jellyfin_catalog_service, plex_catalog_service
 from app.services import unified_download_catalog_service as unified_catalog
 
 logger = logging.getLogger("plexhub.api.admin_unified_downloads")
@@ -142,7 +142,9 @@ async def admin_unified_downloads_index(
     page_size: int = Query(24, ge=6, le=200),
     db: AsyncSession = Depends(get_db),
 ):
-    await jellyfin_sync_service.ensure_env_server_seeded(db)
+    # Read-only GET: the `.env` Jellyfin server is seeded by the master boot
+    # task and by `run_full_sync` (POST /admin/jellyfin-downloads/sync), never
+    # from a GET handler.
     media_type = type if type in ("movie", "show") else "movie"
     days_i = _parse_opt_int(days)
     year_i = _parse_opt_int(year)

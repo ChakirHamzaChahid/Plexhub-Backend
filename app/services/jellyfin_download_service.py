@@ -30,6 +30,7 @@ from app.services.download_service import (
     find_non_terminal_job,
     resolve_target_library,
 )
+from app.services.jellyfin_api_service import JellyfinApiError
 from app.utils.db_retry import run_with_retry
 from app.utils.server_id import is_jellyfin_server_id, parse_jellyfin_server_id
 from app.utils.time import now_ms
@@ -377,11 +378,24 @@ async def resolve_job_urls(session_factory, job: DownloadJob) -> list[str]:
     server, item = await run_with_retry(_do, op="resolve_jellyfin_job_url")
     if server is None or item is None:
         return []
-    if not server.base_url or not server.access_token:
+    if not server.base_url:
+        return []
+
+    # Re-auth once if the stored token is missing/expired (401 on a cheap
+    # probe), through the same per-server serialized path as the catalogue
+    # sync — concurrent jobs of one server never re-authenticate twice.
+    from app.services.jellyfin_sync_service import get_valid_token
+
+    try:
+        token_pair = await get_valid_token(session_factory, raw_server_id)
+    except JellyfinApiError as exc:
+        logger.warning("Jellyfin re-auth failed for job %s: %s", job.id, str(exc)[:200])
+        return []
+    if not token_pair or not token_pair[0]:
         return []
 
     base = server.base_url.rstrip("/")
-    token = server.access_token
+    token = token_pair[0]
     item_id = item.jellyfin_item_id or item.rating_key.split("::", 1)[0]
     ext = _ext_for(item)
 

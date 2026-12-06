@@ -34,7 +34,23 @@ _FRACTIONAL_RE = re.compile(r"(\.\d{6})\d+")
 
 
 class JellyfinApiError(Exception):
-    """Non-recoverable Jellyfin API failure (secret-free message)."""
+    """Non-recoverable Jellyfin API failure (secret-free message).
+
+    ``status_code`` carries the upstream HTTP status when the failure came
+    from an HTTP response (``None`` for transport errors / local validation),
+    so callers can detect an expired token (401) without parsing the message.
+    """
+
+    def __init__(self, message: str = "", status_code: Optional[int] = None) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+
+
+def is_unauthorized(exc: BaseException) -> bool:
+    """True when *exc* is a Jellyfin 401 (expired/revoked token)."""
+    return isinstance(exc, JellyfinApiError) and (
+        exc.status_code == 401 or "HTTP 401" in str(exc)
+    )
 
 
 @dataclass(frozen=True)
@@ -176,7 +192,11 @@ class JellyfinApiService:
             timeout = float(getattr(settings, "JELLYFIN_PROBE_TIMEOUT", 10) or 10)
             self._client = httpx.AsyncClient(
                 timeout=httpx.Timeout(connect=timeout, read=30.0, write=10.0, pool=10.0),
-                follow_redirects=True,
+                # The base URL comes from admin input and requests carry the
+                # `X-Emby-Token` / credentials: never follow a redirect blindly
+                # (SSRF pivot + token leak to the redirect target). A 3xx is
+                # surfaced as an explicit error by `_request` instead.
+                follow_redirects=False,
             )
         return self._client
 
@@ -214,12 +234,18 @@ class JellyfinApiService:
             if resp.status_code in _RETRYABLE_STATUSES and attempt < len(_RETRY_DELAYS):
                 await asyncio.sleep(_RETRY_DELAYS[attempt])
                 continue
-            if resp.status_code == 401:
-                raise JellyfinApiError(f"{op}: identifiants invalides (HTTP 401)") from None
-            if resp.status_code == 403:
-                raise JellyfinApiError(f"{op}: accès refusé (HTTP 403)") from None
-            if resp.status_code >= 400:
-                raise JellyfinApiError(f"{op}: HTTP {resp.status_code}") from None
+            code = resp.status_code
+            if 300 <= code < 400:
+                raise JellyfinApiError(
+                    f"{op}: redirection refusée (HTTP {code}) — renseigne l'URL finale du serveur",
+                    status_code=code,
+                ) from None
+            if code == 401:
+                raise JellyfinApiError(f"{op}: identifiants invalides (HTTP 401)", status_code=401) from None
+            if code == 403:
+                raise JellyfinApiError(f"{op}: accès refusé (HTTP 403)", status_code=403) from None
+            if code >= 400:
+                raise JellyfinApiError(f"{op}: HTTP {code}", status_code=code) from None
             return resp
         raise JellyfinApiError(f"{op}: {type(last_exc).__name__ if last_exc else 'error'}") from None
 
@@ -232,6 +258,18 @@ class JellyfinApiService:
             return resp.status_code == 200 and isinstance(resp.json(), dict)
         except Exception:
             return False
+
+    async def check_token(self, base_url: str, access_token: str) -> None:
+        """Cheap authenticated call (``/System/Info``) used to detect an
+        expired token before handing download URLs to the worker. Raises
+        ``JellyfinApiError`` (``status_code=401`` when the token is rejected)."""
+        base = normalize_base_url(base_url)
+        await self._request(
+            "GET",
+            f"{base}/System/Info",
+            op="jellyfin_check_token",
+            headers={"X-Emby-Token": access_token},
+        )
 
     async def get_public_info(self, base_url: str) -> dict[str, Any]:
         """Fetch ``/System/Info/Public`` (ServerName, Id)."""

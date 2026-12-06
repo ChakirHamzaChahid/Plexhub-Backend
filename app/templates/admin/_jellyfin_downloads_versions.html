@@ -1,4 +1,4 @@
-<div class="text-xs">
+<div class="text-xs jf-versions">
   <div class="mb-3 text-slate-600 font-medium">
     {{ title }}{% if year %} ({{ year }}){% endif %}
   </div>
@@ -88,6 +88,32 @@
       <p class="text-slate-400 italic">Aucune source disponible.</p>
       {% endif %}
     </div>
+
+    {% if episodes_missing %}
+      {# Lazy episode sync is a WRITE (network + DB): it goes through an explicit
+         hx-post (CSRF-checked), never through this GET-rendered fragment. #}
+      {% if not episodes_sync_attempted %}
+      <div class="mb-3 text-slate-400"
+           hx-post="/admin/jellyfin-downloads/{{ unification_id }}/sync-episodes"
+           hx-trigger="load"
+           hx-target="closest .jf-versions"
+           hx-swap="outerHTML">
+        Chargement des épisodes depuis Jellyfin…
+      </div>
+      {% else %}
+      <div class="mb-3 text-slate-500">
+        Certains épisodes n'ont pas pu être récupérés depuis Jellyfin.
+        <button type="button"
+                class="ml-1 px-2 py-0.5 rounded border border-purple-200 text-purple-700 hover:bg-purple-50"
+                hx-post="/admin/jellyfin-downloads/{{ unification_id }}/sync-episodes"
+                hx-target="closest .jf-versions"
+                hx-swap="outerHTML">
+          Réessayer
+        </button>
+        <span class="text-slate-400">(nouvelle tentative possible après une minute)</span>
+      </div>
+      {% endif %}
+    {% endif %}
 
     {% if seasons %}
     <div class="mb-4">

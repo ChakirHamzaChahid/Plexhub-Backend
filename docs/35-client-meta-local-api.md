@@ -1,6 +1,23 @@
 # Guide d'intégration Client — API Métadonnées Locales & Consolidées (`/api/meta/*`)
 
-Document de référence pour **PlexHubTV** (client Android TV) afin de consommer le scraper local et consolidé du Backend (`Plexhub Backend`).
+Document de référence pour **PlexHubTV / FlexHubTV** (client Android TV) afin de consommer le scraper local et consolidé du Backend (`Plexhub Backend`).
+
+## Changelog
+
+- **v2 (`apiVersion: 2`, 2026-12-06 — Plan B1→B12)** : tous les changements sont strictement additifs (aucun champ existant retiré ni renommé).
+  - **B1** : score de confiance déterministe (`confidence`, `yearDelta`, `titleSimilarity`, `typeMatched`, `candidatesCount`) dans `/lookup`, `/resolve` et `/detail`.
+  - **B2** : `/lookup` (et `/resolve`) acceptent `tvdbId`, `malId`, `anilistId`, `originalTitle`, `altTitles` avec ordre de résolution ID → titre et repli automatique si un ID est inconnu.
+  - **B3** : nouveaux endpoints `GET /api/meta/seasons/{imdbId}` et `GET /api/meta/seasons/{imdbId}/{seasonNumber}` (cache serveur 14 j).
+  - **B4** : nouvel endpoint `POST /api/meta/resolve/batch` (max 50 items, erreurs isolées, concurrence bornée, rate limit = 1 par item).
+  - **B5** : classifications normalisées (`certFr`, `certUs` sur échelles fermées, `certFrRaw`/`certUsRaw` pour les valeurs non mappables, `minAge` consolidé).
+  - **B6** : file de préchargement asynchrone `tmdb_details` déclenchée par `/lookup` (`detailsPending: true`), bornée et sous quotas TMDb.
+  - **B7** : distribution structurée `cast` (max 30, trié par `order`) et `crew` (Director/Writer/Screenplay/Story/Creator) dans `/resolve` et `/detail`.
+  - **B8** : tableau `genreList: list[str]` en complément de la chaîne `genres`.
+  - **B9** : cache HTTP `ETag`, `Cache-Control: private, max-age=…` et `304 Not Modified` sur `/detail`, `/status` et `/seasons`.
+  - **B10** : `features` par fonctionnalité et `apiVersion: 2` dans `GET /api/meta/status`.
+  - **B11** : `trailers` et `collection` dans `/resolve` et `/detail`.
+  - **B12** : paramètre `wait=short` sur `/resolve` et `/detail` (réponse immédiate avec `partial: true` + remplissage du cache en tâche de fond).
+- **v1** : `/lookup`, `/resolve`, `/detail`, `/episodes/{imdbId}`, `/status`, `/proxy/*`, `/sync`.
 
 ---
 
@@ -8,55 +25,62 @@ Document de référence pour **PlexHubTV** (client Android TV) afin de consommer
 
 - **Base URL** : `BuildConfig.AI_BACKEND_URL` (ex. `https://plexhub.plexhubtv.uk/` ou `http://192.168.0.175:8070/`)
 - **Header requis** : `X-API-Key: <AI_API_KEY>` (la même clé déjà utilisée par l'app pour `/api/ai/*` et l'appairage TV).
-- Aucune authentification supplémentaire n'est requise pour `/api/meta/lookup`, `/api/meta/resolve`, `/api/meta/detail`, `/api/meta/episodes/{imdbId}`, `/api/meta/status` et `/api/meta/proxy/*`.
+- Aucune authentification supplémentaire n'est requise pour `/api/meta/lookup`, `/api/meta/resolve`, `/api/meta/resolve/batch`, `/api/meta/detail`, `/api/meta/seasons/*`, `/api/meta/episodes/{imdbId}`, `/api/meta/status` et `/api/meta/proxy/*`.
 - Seul `POST /api/meta/sync` est réservé à l'opérateur (clé maître).
 
 ### Activation & codes d'erreur
 
 - **Opt-in** : `META_LOCAL_ENABLED=false` par défaut. Tant qu'il n'est pas passé à `true`, **toutes** les routes `/api/meta/*` répondent **503** (fail-closed, même convention que `/dav`) après l'authentification (sans clé → 401), et aucun job de synchro n'est planifié. L'app doit traiter un 503 comme « Backend sans base locale » et retomber sur son flux TMDb/OMDb direct.
-- **429** : limite par clé API, fenêtre glissante de 60 s (`META_RATE_LIMIT_PER_MINUTE`, défaut 300, `<= 0` désactive). En-tête `Retry-After` (secondes). Le proxy OMDb renvoie aussi 429 quand le **budget OMDb quotidien partagé** (`OMDB_DAILY_LIMIT`, le même compteur que l'enrichissement) est épuisé ; les réponses en cache ne le consomment pas.
-- **422** : `imdbId` doit respecter `^tt\d{5,10}$` (`/resolve`, `/detail`, `/episodes/{imdbId}`, `/proxy/omdb`) ; l'id Fanart.tv doit être numérique ou un `imdbId` (`/proxy/fanart/{type}/{id}`). Rejet avant tout appel externe. (`/lookup` reste tolérant : `imdb://tt…` ou chiffres seuls sont normalisés, sans appel externe.)
+- **429** : limite par clé API, fenêtre glissante de 60 s (`META_RATE_LIMIT_PER_MINUTE`, défaut 300, `<= 0` désactive). En-tête `Retry-After` (secondes). Sur `/resolve/batch`, le rate limit compte **1 par item**. Le proxy OMDb renvoie aussi 429 quand le **budget OMDb quotidien partagé** (`OMDB_DAILY_LIMIT`) est épuisé ; les réponses en cache ne le consomment pas.
+- **422** : `imdbId` doit respecter `^tt\d{5,10}$` (`/resolve`, `/detail`, `/seasons/*`, `/episodes/{imdbId}`, `/proxy/omdb`) ; l'id Fanart.tv doit être numérique ou un `imdbId` (`/proxy/fanart/{type}/{id}`). Rejet avant tout appel externe. (`/lookup` reste tolérant : `imdb://tt…` ou chiffres seuls sont normalisés, sans appel externe.)
 - **409** : `POST /api/meta/sync` alors qu'une synchro (manuelle ou planifiée) tourne déjà.
+- **304 Not Modified** (B9) : si `If-None-Match` correspond à l'`ETag` courant sur `GET /detail`, `GET /status`, `GET /seasons/{imdbId}` ou `GET /seasons/{imdbId}/{seasonNumber}`.
 
 ---
 
 ## 2. Vue d'ensemble des endpoints
 
-| Endpoint | Méthode | Usage côté PlexHubTV |
-|---|---|---|
-| `/api/meta/lookup` | `POST` | **À l'ajout / synchro d'une source** (lots jusqu'à 500 titres) : récupère IDs, `isAdult`, notes IMDb/TMDb/TVmaze, `certFr`/`certUs` sans aucun appel externe. |
-| `/api/meta/resolve` | `POST` | **Écran Détail d'un média** : agrège tous les scrapers (IMDb + TMDb + OMDb + TVDB + Fanart.tv + TVmaze + MAL/Jikan + AniList) avec toutes les notes et synopsis priorisé (TMDb d'abord). |
-| `/api/meta/detail` | `GET` | Alias `GET` de `/api/meta/resolve` (mêmes paramètres en query string). |
-| `/api/meta/episodes/{imdbId}` | `GET` | Liste des épisodes (saison/numéro/`tconst`) d'une série depuis `imdb_episodes`. |
-| `/api/meta/status` | `GET` | État et fraîcheur des dumps locaux (`imdb_*`, `tmdb_*`, `anime_offline`, `tvmaze`). |
-| `/api/meta/proxy/*` | `GET` | Accès direct aux réponses brutes mises en cache (OMDb, TVDB, Fanart.tv, TVmaze, Jikan, AniList). |
+| Endpoint | Méthode | Cache HTTP | Usage côté PlexHubTV |
+|---|---|---|---|
+| `/api/meta/lookup` | `POST` | — | **À l'ajout / synchro d'une source** (lots jusqu'à 500 titres) : récupère IDs, score de confiance (B1), `isAdult`, `certFr`/`certUs`/`minAge` (B5), notes IMDb/TMDb/TVmaze sans aucun appel externe bloquant (préchargement `tmdb_details` en fond, B6). |
+| `/api/meta/resolve` | `POST` | — | **Écran Détail / Scrapper** : agrège tous les scrapers (IMDb + TMDb + OMDb + TVDB + Fanart.tv + TVmaze + MAL/Jikan + AniList) avec notes, synopsis, `cast`/`crew`, `trailers`, `collection`. Supporte `?wait=short` (B12). |
+| `/api/meta/resolve/batch` | `POST` | — | **Scraping de masse** (max 50 items, concurrence bornée, erreurs isolées par item, rate limit = 1/item). |
+| `/api/meta/detail` | `GET` | `ETag`, `max-age=3600` (`no-cache` si `partial`/`refresh`) | Alias `GET` de `/api/meta/resolve`. |
+| `/api/meta/seasons/{imdbId}` | `GET` | `ETag`, `max-age=86400` | Saisons TMDb triées d'une série (cache serveur 14 j). `404` si inconnue, `503` si coupé. |
+| `/api/meta/seasons/{imdbId}/{seasonNumber}` | `GET` | `ETag`, `max-age=86400` | Épisodes TMDb triés d'une saison (cache serveur 14 j). `404` si inexistante, `503` si coupé. |
+| `/api/meta/episodes/{imdbId}` | `GET` | — | Liste des épisodes (saison/numéro/`tconst`) d'une série depuis `imdb_episodes`. |
+| `/api/meta/status` | `GET` | `ETag`, `max-age=60` | État et fraîcheur des dumps locaux, `features` actives et `apiVersion` (2). |
+| `/api/meta/proxy/*` | `GET` | — | Accès direct aux réponses brutes mises en cache (OMDb, TVDB, Fanart.tv, TVmaze, Jikan, AniList). |
 
 ---
 
 ## 3. `POST /api/meta/lookup` (Batch import / protection Enfant)
 
-Idéal lors de l'ajout d'un compte Xtream, Plex ou Jellyfin : envoyer les titres par paquets de **100 à 500** pour poser immédiatement `imdbId`, `tmdbId`, `tvdbId`, `malId`/`anilistId`, `isAdult`, `certFr`/`certUs` et les notes.
-
-### Requête
+### Requête (B2)
 ```json
 {
   "items": [
     {
       "imdbId": "tt0816692",
       "tmdbId": null,
+      "tvdbId": null,
+      "malId": null,
+      "anilistId": null,
       "title": "Interstellar",
+      "originalTitle": "Interstellar",
+      "altTitles": ["Interstellaire"],
       "year": 2014,
       "type": "movie"
-    },
-    {
-      "title": "Frieren",
-      "year": 2023,
-      "type": "show"
     }
   ]
 }
 ```
-Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"show"` (optionnel).
+Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"show"` (optionnel) ; `altTitles` max 10 éléments de ≤ 300 caractères. Un item sans aucun champ exploitable (`{}`) renvoie `matched: false` sans faire échouer le lot (pas de 422).
+
+**Ordre de résolution (B2)** :
+1. IDs : `imdbId` → `tmdbId` → `tvdbId` → `malId` → `anilistId` (`matchMethod="id"`). Un ID inconnu ne fait pas échouer l'item : la résolution retombe sur l'ID suivant puis sur le titre.
+2. Titres avec année : `title` + `year` → `originalTitle` + `year` → `altTitles` + `year` (`aka_year`).
+3. Titres sans année : `title` → `originalTitle` → `altTitles` (`aka`).
 
 ### Réponse (`200 OK`)
 ```json
@@ -66,6 +90,11 @@ Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"sh
       "index": 0,
       "matched": true,
       "matchMethod": "id",
+      "confidence": 1.0,
+      "yearDelta": 0,
+      "titleSimilarity": 1.0,
+      "typeMatched": true,
+      "candidatesCount": 1,
       "imdbId": "tt0816692",
       "tmdbId": 157336,
       "tvdbId": null,
@@ -84,7 +113,12 @@ Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"sh
       "isAdult": false,
       "certification": "10",
       "certFr": "10",
+      "certFrRaw": null,
       "certUs": "PG-13",
+      "certUsRaw": null,
+      "minAge": 10,
+      "genreList": ["Aventure", "Drame", "Science-Fiction"],
+      "detailsPending": null,
       "sources": {
         "imdbId": "imdb_local",
         "tmdbId": "tmdb_export",
@@ -100,135 +134,138 @@ Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"sh
 }
 ```
 
-### Règles côté PlexHubTV
-- **`results[i]`** correspond 1-pour-1 à **`items[i]`** (`index == i`).
-- **Protection profil Enfant** : si `isAdult == true`, bloquer/masquer sur les profils Enfant dès l'import (sans attendre le scraping TMDb individuel). Utiliser aussi `certFr` / `certUs` si disponibles.
-- **Note affichée** : `rating` contient la note IMDb (ou repli TMDb/TVmaze si IMDb absent) ; `tmdbRating` contient la note TMDb quand la fiche TMDb locale est présente.
-- **`matchMethod`** (nouveau, `null` si `matched == false`) indique la fiabilité de la correspondance : `"id"` (un `imdbId`/`tmdbId` a été envoyé), `"title_year"` (titre principal + année), `"title"` (titre principal seul), `"aka_year"` (titre alternatif/localisé `imdb_akas` + année), `"aka"` (titre alternatif seul, le moins sûr). PlexHubTV peut ignorer les IDs/notes d'un résultat `"title"` ou `"aka"` pour les titres ambigus. Champ additif : un client qui l'ignore reste compatible.
-- **IDs anime (`malId`, `anilistId`, `kitsuId`, `anidbId`)** : ils ne sont rattachés que si le titre est un anime plausible — le **type** (`movie` vs `show`) et l'**année** (±1 an dès que l'année est connue) doivent correspondre dans l'anime-offline-database (ex. *One Piece* 2023 live-action et *Death Note* 2017 film Netflix ne reçoivent plus les IDs des animes de 1999/2006) ; et si la fiche TMDb locale a des genres sans « Animation »/« Anime », aucun ID anime n'est renvoyé (ex. *Dune* 2021 ne reçoit plus les IDs de *Suna no Wakusei*).
+### Barème de confiance déterministe (B1)
+Présent dans `/lookup`, `/resolve` et `/detail` :
+- `confidence` (`0.0`–`1.0`, `null` si `matched=false`) :
+  - `matchMethod == "id"` : **1.0** (plafonné à `0.4` si `typeMatched == false`).
+  - Match par titre : base `0.55 + 0.40 * titleSimilarity` (ex. `title_year`, même type, `yearDelta=0`, `titleSimilarity >= 0.95` → **≥ 0.93**).
+  - `aka_year` ou `aka` : **−0.05**.
+  - Chaque année d'écart (`yearDelta = |year_demandée - year_trouvée|`) : **−0.15** (`−0.10` si année demandée mais absente du candidat).
+  - Sans année demandée (`title` / `aka`) : **−0.15**.
+  - Type inversé (`typeMatched == false`) : **plafonné à 0.4**.
+  - Candidats ex æquo (`candidatesCount > 1`) : **plafonné à 0.6**.
+- `titleSimilarity` : meilleure similarité `SequenceMatcher` (0.0–1.0) entre les titres normalisés demandés (`title`, `originalTitle`, `altTitles`) et ceux du candidat (`primaryTitle`, `originalTitle`, `localizedTitle`, `aka`).
+
+### Classifications normalisées & `minAge` (B5)
+- **`certFr`** (échelle fermée) : `"TP"`, `"10"`, `"12"`, `"16"`, `"18"` ou `null`.
+  - Mapping : `U`, `Tous publics`, `Tout public`, `ALL`, `0`, `0+` → `"TP"` ; `-10`/`10+` → `"10"` ; `-12`/`12+` → `"12"` ; `-16`/`16+` → `"16"` ; `-18`/`18+`/`X`/`XXX` → `"18"`.
+  - Toute valeur non mappable produit `certFr: null` et conserve la chaîne brute dans **`certFrRaw`**.
+- **`certUs`** (échelle fermée) : `"G"`, `"PG"`, `"PG-13"`, `"R"`, `"NC-17"`, `"TV-Y"`, `"TV-Y7"`, `"TV-G"`, `"TV-PG"`, `"TV-14"`, `"TV-MA"` ou `null` (ex. `TV-Y7-FV` → `"TV-Y7"`).
+  - Toute valeur non mappable produit `certUs: null` et conserve la chaîne brute dans **`certUsRaw`**.
+- **`certification`** : choisie par priorité **`certFr` (FR, source TMDb) → `certUs` (US, source TMDb) → `Rated` (OMDb sur `/resolve` & `/detail`) → valeur brute**.
+- **`minAge`** (`int` ou `null`) : priorité **`isAdult == true` (toujours `18`) → `certFr` → `certUs` → `certification`**.
+  - Équivalences : `TP`/`G`/`TV-Y`/`TV-G` = `0`, `TV-Y7` = `7`, `10`/`PG`/`TV-PG` = `10`, `12` = `12`, `PG-13` = `13`, `TV-14` = `14`, `16` = `16`, `R`/`TV-MA` = `17`, `18`/`NC-17` = `18`.
+
+### Préchargement asynchrone `tmdb_details` (B6)
+Quand un item matché a un `tmdbId` sans ligne locale `tmdb_details` (et que `TMDB_API_KEY` + `META_DETAILS_PREFETCH_ENABLED=true` sont actifs), `/lookup` répond immédiatement avec `detailsPending: true` et met `(media_type, tmdb_id)` dans une file bornée dédupliquée qui appelle TMDb en tâche de fond sous quota (`META_DETAILS_PREFETCH_INTERVAL_S`). Un lookup ultérieur renvoie `certFr`, `certUs`, `minAge`, `tmdbRating` et `detailsPending: null`.
 
 ---
 
-## 4. `POST /api/meta/resolve` & `GET /api/meta/detail` (Fiche consolidée complète)
+## 4. `POST /api/meta/resolve`, `POST /api/meta/resolve/batch` & `GET /api/meta/detail`
 
-Utilisé pour récupérer **l'ensemble des informations consolidées d'un média** en interrogeant tous les scrapers disponibles (base locale + caches TMDb/OMDb/TVDB/Fanart/TVmaze/Jikan/AniList).
+### Requête (`POST /api/meta/resolve` ou `GET /api/meta/detail`)
+Accepte `imdbId`, `tmdbId`, `tvdbId`, `tvmazeId`, `malId`, `anilistId`, `title`, `originalTitle`, `altTitles` (POST), `year`, `type`, `refresh` (défaut `false`), et **`wait`** (`"full"` par défaut ou **`"short"`**, B12).
 
-### Requête (`POST /api/meta/resolve`)
+Avec **`wait=short`** (query `?wait=short` ou champ JSON) : répond immédiatement à partir du cache local et des dumps (`meta_local.db` + `meta_provider_cache`), avec **`partial: true`** si au moins un fournisseur configuré n'était pas en cache, et déclenche le remplissage complet du cache en tâche de fond.
+
+### Réponse (`200 OK`)
+En plus des champs v1 (tous conservés tels quels : `matchMethod`, `matched`, `type`, `ids`, `title`, `originalTitle`, `localizedTitle`, `year`, `overview`, `genres`, `runtimeMinutes`, `director`, `actors`, `posterUrl`, `backdropUrl`, `logoUrl`, `isAdult`, `certFr`, `certUs`, `certification`, `ratings`, `sources`), la réponse inclut :
+- **B1** : `confidence`, `yearDelta`, `titleSimilarity`, `typeMatched`, `candidatesCount`
+- **B5** : `certFrRaw`, `certUsRaw`, `minAge`
+- **B7** :
+  - `cast`: `[{ "name", "character", "tmdbPersonId", "profileUrl", "order" }]` (max 30, trié par `order`)
+    (aussi rempli pour les titres déjà présents dans `tmdb_details` : les extras TMDb sont récupérés à la demande, ou par le préchargement B6 ; en `wait=short`, ils arrivent au rafraîchissement suivant avec `partial: true`)
+  - `crew`: `[{ "name", "job", "department", "tmdbPersonId", "profileUrl" }]` (Director, Writer, Screenplay, Story, Creator)
+- **B8** : `genreList: ["Action", "Science-Fiction"]`
+- **B11** :
+  - `trailers`: `[{ "site", "key", "name", "type", "lang" }]`
+  - `collection`: `{ "tmdbId", "name", "posterUrl" }` (films uniquement, sinon `null`)
+- **B12** : `partial: bool`
+
+### `POST /api/meta/resolve/batch` (B4)
 ```json
 {
-  "imdbId": "tt0133093",
-  "tmdbId": 603,
-  "tvdbId": null,
-  "tvmazeId": null,
-  "malId": null,
-  "anilistId": null,
-  "title": "The Matrix",
-  "year": 1999,
-  "type": "movie",
+  "items": [
+    { "imdbId": "tt0133093", "type": "movie" },
+    { "title": "Breaking Bad", "year": 2008, "type": "show" }
+  ],
   "refresh": false
 }
 ```
-Équivalent `GET` :
-`GET /api/meta/detail?imdbId=tt0133093&type=movie`
-
-### Réponse (`200 OK`)
+Réponse (`200 OK`) :
 ```json
 {
-  "matched": true,
-  "type": "movie",
-  "ids": {
-    "imdbId": "tt0133093",
-    "tmdbId": 603,
-    "tvdbId": null,
-    "tvmazeId": null,
-    "malId": null,
-    "anilistId": null,
-    "kitsuId": null,
-    "anidbId": null
-  },
-  "title": "Matrix",
-  "originalTitle": "The Matrix",
-  "localizedTitle": "Matrix",
-  "year": 1999,
-  "overview": "Programmeur anonyme dans un service administratif...",
-  "genres": "Action, Science-Fiction",
-  "runtimeMinutes": 136,
-  "director": "Lana Wachowski, Lilly Wachowski",
-  "actors": "Keanu Reeves, Laurence Fishburne",
-  "posterUrl": "https://image.tmdb.org/t/p/w500/...",
-  "backdropUrl": "https://image.tmdb.org/t/p/w1280/...",
-  "logoUrl": "https://assets.fanart.tv/...",
-  "isAdult": false,
-  "certFr": "12",
-  "certUs": "R",
-  "certification": "12",
-  "ratings": {
-    "imdb": { "score": 8.7, "votes": 2000000, "scale": 10 },
-    "tmdb": { "score": 8.2, "votes": 25000, "scale": 10 },
-    "rottenTomatoes": { "score": 83, "scale": 100 },
-    "metacritic": { "score": 73, "scale": 100 },
-    "tvmaze": { "score": 8.5, "scale": 10 },
-    "mal": { "score": 9.31, "votes": 500000, "scale": 10 },
-    "anilist": { "score": 91, "scale": 100 }
-  },
-  "sources": {
-    "overview": "tmdb_detail",
-    "posterUrl": "tmdb_detail",
-    "backdropUrl": "tmdb_detail",
-    "logoUrl": "fanart_proxy",
-    "certFr": "tmdb_detail"
-  }
+  "results": [
+    { "index": 0, "ok": true, "error": null, "data": { "...": "même schéma que /resolve" } },
+    { "index": 1, "ok": true, "error": null, "data": { "...": "même schéma que /resolve" } }
+  ]
 }
 ```
-
-> Les clés de `ratings` ne sont présentes que lorsque le fournisseur correspondant a retourné une note.  
-> `overview` suit la priorité : **TMDb** (si non vide) → **TVDB** → **OMDb** → **TVmaze** → **AniList** → **Jikan/MAL**.  
-> `matchMethod` (même sémantique que pour `/lookup`) figure en tête de la réponse.
-
-**Latence bornée** : les fournisseurs externes (OMDb, TVDB, Fanart.tv, TVmaze, AniList) sont interrogés **en parallèle**, chacun avec un budget de `META_DETAIL_PROVIDER_TIMEOUT_S` secondes (4 s par défaut). Un fournisseur lent ou en panne est simplement absent de la réponse (ses notes/synopsis manquent) au lieu de bloquer l'écran. **Jikan (MyAnimeList)** est **désactivé par défaut** (`META_JIKAN_ENABLED=false`, retourne `503` sur `/proxy/jikan/{malId}` et n'est pas interrogé par `/detail` — AniList couvre déjà les animes sans latence). Un second appel (cache chaud) complète généralement la fiche.
-
-**Garde anime** : si la fiche TMDb récupérée a des genres sans « Animation »/« Anime », les IDs MAL/AniList/Kitsu/AniDB déduits de l'anime-offline-database sont retirés et Jikan/AniList ne sont pas appelés (les IDs envoyés explicitement par le client sont conservés).
+- Max **50 items** (`> 50` ou `0` → `422`).
+- Ordre conservé (`index` 0..N-1). Un item invalide renvoie `ok: false`, `error: "..."`, `data: null` sans bloquer les autres.
+- Exécution parallèle bornée (`META_RESOLVE_BATCH_CONCURRENCY`, défaut 8). Le rate limit compte **1 par item**.
 
 ---
 
-## 5. Autres endpoints utiles
+## 5. Saisons, Épisodes & Status
 
-### `GET /api/meta/episodes/{imdbId}`
-Renvoie les épisodes connus dans `imdb_episodes`. Le dump IMDb des épisodes n'est importé que si `META_IMDB_INCLUDE_EPISODES=true` (défaut `false` : la source `imdb_episodes` apparaît alors en `state: "disabled"` dans `/api/meta/status` et la liste est vide) :
+### `GET /api/meta/seasons/{imdbId}` (B3 + B9)
+Paramètres : `tmdbId` (optionnel), `lang` (défaut `fr`, format `xx` ou `xx-XX`, sinon `422`).
 ```json
 {
-  "imdbId": "tt0903747",
-  "episodes": [
+  "seasons": [
     {
-      "imdbId": "tt0959621",
       "seasonNumber": 1,
-      "episodeNumber": 1,
-      "title": "Pilot",
-      "rating": 9.0,
-      "votes": 45000
+      "name": "Saison 1",
+      "overview": "...",
+      "posterUrl": "https://image.tmdb.org/t/p/w500/...",
+      "airDate": "2008-01-20",
+      "episodeCount": 7
     }
   ]
 }
 ```
 
-### `GET /api/meta/status`
-Permet de vérifier la fraîcheur des bases locales (utile dans l'écran Diagnostics / Settings de l'app) :
+### `GET /api/meta/seasons/{imdbId}/{seasonNumber}` (B3 + B9)
+Paramètres : `tmdbId` (optionnel), `lang` (défaut `fr`, format `xx` ou `xx-XX`, sinon `422`).
 ```json
 {
-  "enabled": true,
-  "sources": [
-    { "source": "imdb_basics", "state": "idle", "lastUpdatedAt": 1796548000000, "fileDate": "2026-12-06", "rowCount": 2150000, "error": null },
-    { "source": "imdb_ratings", "state": "idle", "lastUpdatedAt": 1796548100000, "fileDate": "2026-12-06", "rowCount": 1480000, "error": null },
-    { "source": "imdb_episodes", "state": "idle", "lastUpdatedAt": 1796548200000, "fileDate": "2026-12-06", "rowCount": 8500000, "error": null },
-    { "source": "imdb_akas", "state": "idle", "lastUpdatedAt": 1796548300000, "fileDate": "2026-12-06", "rowCount": 4200000, "error": null },
-    { "source": "tmdb_movies", "state": "idle", "lastUpdatedAt": 1796548400000, "fileDate": "2026-12-06", "rowCount": 980000, "error": null },
-    { "source": "tmdb_tv", "state": "idle", "lastUpdatedAt": 1796548450000, "fileDate": "2026-12-06", "rowCount": 190000, "error": null },
-    { "source": "tmdb_details", "state": "idle", "lastUpdatedAt": 1796548500000, "fileDate": "2026-12-06", "rowCount": 12400, "error": null },
-    { "source": "anime_offline", "state": "idle", "lastUpdatedAt": 1796548600000, "fileDate": "2026-12-06", "rowCount": 38000, "error": null },
-    { "source": "tvmaze", "state": "idle", "lastUpdatedAt": 1796548700000, "fileDate": "2026-12-06", "rowCount": 80000, "error": null }
+  "episodes": [
+    {
+      "episodeNumber": 1,
+      "name": "Pilot",
+      "overview": "...",
+      "stillUrl": "https://image.tmdb.org/t/p/w500/...",
+      "airDate": "2008-01-20",
+      "runtime": 58,
+      "rating": 8.9
+    }
   ]
 }
 ```
+Retourne `404` si la série ou la saison est inconnue, `503` si `META_SEASONS_ENABLED=false` ou `TMDB_API_KEY` absente. Cache serveur 14 j + `ETag` / `Cache-Control: private, max-age=86400`.
+
+### `GET /api/meta/status` (B9 + B10)
+```json
+{
+  "enabled": true,
+  "apiVersion": 2,
+  "features": {
+    "episodes": false,
+    "seasons": true,
+    "jikan": false,
+    "omdbProxy": true,
+    "resolveBatch": true,
+    "detailsPrefetch": true
+  },
+  "sources": [
+    { "source": "imdb_basics", "state": "idle", "lastUpdatedAt": 1796548000000, "fileDate": "2026-12-06", "rowCount": 2150000, "error": null }
+  ]
+}
+```
+
+### `GET /api/meta/episodes/{imdbId}`
+Renvoie les épisodes connus dans `imdb_episodes` (actif uniquement si `META_IMDB_INCLUDE_EPISODES=true`).
 
 ### Proxies directs avec cache
 - `GET /api/meta/proxy/omdb?imdbId=tt0133093` (ou `?title=...&year=...`)
@@ -240,8 +277,9 @@ Permet de vérifier la fraîcheur des bases locales (utile dans l'écran Diagnos
 
 ---
 
-## 6. Stratégie recommandée pour PlexHubTV
+## 6. Stratégie recommandée pour PlexHubTV / FlexHubTV
 
-1. **Mode Play (sans Backend configuré)** : garder le flux TMDb/OMDb direct actuel intact (`AI_BACKEND_URL` vide → fallback transparent).
-2. **À l'ajout / synchro d'une source** : appeler `POST /api/meta/lookup` par lots de 250–500 titres pour remplir `imdbId`, `tmdbId`, `isAdult`, `certFr`/`certUs`, `rating` et `malId`/`anilistId`.
-3. **À l'ouverture d'une fiche média** : si `AI_BACKEND_URL` est configuré, appeler `GET /api/meta/detail` (ou `POST /api/meta/resolve`) pour récupérer toutes les notes (`ratings.*`), le synopsis consolidé (`overview`) et les artworks (`posterUrl`, `backdropUrl`, `logoUrl`).
+1. **Détection de capacités** : lire `GET /api/meta/status` (avec `If-None-Match`) pour vérifier `apiVersion >= 2` et les `features` actives.
+2. **Passe en lot après synchro** : appeler `POST /api/meta/lookup` par paquets de 250–500 titres avec tous les IDs disponibles (`imdbId`, `tmdbId`, `tvdbId`, `malId`, `anilistId`) et `originalTitle`/`altTitles`. N'appliquer automatiquement que si `confidence >= 0.9` (ou règle métier stricte). Utiliser `minAge` et `isAdult` pour la garde Enfant.
+3. **Scraping de masse** : utiliser `POST /api/meta/resolve/batch` (paquets ≤ 50).
+4. **Fiche Détail** : appeler `GET /api/meta/detail?wait=short` (avec `ETag`), puis rafraîchir si `partial == true` ; charger les saisons/épisodes via `GET /api/meta/seasons/{imdbId}` quand `features.seasons == true`.

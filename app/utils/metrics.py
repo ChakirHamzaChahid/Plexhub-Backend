@@ -360,6 +360,34 @@ ollama_request_duration_seconds = Histogram(
     buckets=(0.05, 0.1, 0.25, 0.5, 1.0, 2.5, 5.0, 15.0, 30.0, 60.0, 120.0),
 )
 
+# Local meta API `/api/meta/*` (Plan B3/B4/B6/B9/B12).
+META_API_ENDPOINTS = (
+    "lookup", "resolve", "resolve_batch", "detail",
+    "seasons", "season_episodes", "episodes", "status",
+)
+META_API_OUTCOMES = ("ok", "not_modified", "not_found", "disabled", "error")
+meta_api_requests_total = Counter(
+    "plexhub_meta_api_requests_total",
+    "Local metadata API requests, partitioned by endpoint and outcome.",
+    labelnames=("endpoint", "outcome"),
+)
+for _m_ep, _m_out in itertools.product(META_API_ENDPOINTS, META_API_OUTCOMES):
+    meta_api_requests_total.labels(endpoint=_m_ep, outcome=_m_out)
+
+META_PREFETCH_RESULTS = ("enqueued", "fetched", "not_found", "error", "dropped")
+meta_details_prefetch_total = Counter(
+    "plexhub_meta_details_prefetch_total",
+    "Background tmdb_details prefetch queue events triggered by /api/meta/lookup (Plan B6).",
+    labelnames=("result",),
+)
+for _pf_res in META_PREFETCH_RESULTS:
+    meta_details_prefetch_total.labels(result=_pf_res)
+
+meta_details_prefetch_queue_size = Gauge(
+    "plexhub_meta_details_prefetch_queue_size",
+    "Current number of pending (media_type, tmdb_id) items in the tmdb_details prefetch queue.",
+)
+
 
 def setup_instrumentator(app, *, dependencies: list | None = None) -> None:
     """Register the Prometheus instrumentator on the FastAPI app and expose /metrics.

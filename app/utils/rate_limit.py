@@ -144,18 +144,19 @@ class SlidingWindowLimiter:
         max_events: int,
         window_seconds: float,
         now: float | None = None,
+        cost: int = 1,
     ) -> None:
-        """Record one event for `key`.
+        """Record `cost` event(s) for `key` (default 1).
 
         Raises `RateLimitExceeded` if this would exceed `max_events` within
         the trailing `window_seconds`. A REJECTED call is NOT recorded (it
         doesn't count against the caller's own next attempt).
 
-        `max_events <= 0` disables the limiter entirely for this call
+        `max_events <= 0` or `cost <= 0` disables the limiter for this call
         (never records, never raises) — an explicit, documented opt-out,
         mirroring `check_pending_cap`'s own `cap <= 0` convention below.
         """
-        if max_events <= 0:
+        if max_events <= 0 or cost <= 0:
             return
         now = time.monotonic() if now is None else now
         window_start = now - window_seconds
@@ -173,11 +174,12 @@ class SlidingWindowLimiter:
         while events and events[0] <= window_start:
             events.popleft()
 
-        if len(events) >= max_events:
-            retry_after = events[0] + window_seconds - now
+        if len(events) + cost > max_events:
+            retry_after = (events[0] + window_seconds - now) if events else window_seconds
             raise RateLimitExceeded(retry_after)
 
-        events.append(now)
+        for _ in range(cost):
+            events.append(now)
 
     def _evict_if_full(self) -> None:
         """Defensive bound on dict size — see module docstring re: an

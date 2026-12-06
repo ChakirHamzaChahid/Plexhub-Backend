@@ -195,6 +195,7 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
             updated_at INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS ix_tvmaze_imdb ON tvmaze_shows (imdb_id);
+        CREATE INDEX IF NOT EXISTS ix_tvmaze_tvdb ON tvmaze_shows (tvdb_id);
         CREATE INDEX IF NOT EXISTS ix_tvmaze_norm_year ON tvmaze_shows (norm_title, premiered_year);
 
         -- Backend v3: cached proxy responses (TVDB, OMDb, Fanart.tv)

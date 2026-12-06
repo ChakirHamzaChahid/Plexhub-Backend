@@ -1302,3 +1302,826 @@ async def test_jikan_disabled_by_default_returns_503(
     )
     assert r.status_code == 503
     assert route.call_count == 0
+
+
+
+# ── Plan B1–B12 (docs/36-meta-api-evolutions-client.md) ──────────────────────
+
+
+async def test_b1_confidence_scoring_and_diagnostics(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    """B1: deterministic confidence score, yearDelta, titleSimilarity, typeMatched, candidatesCount."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0816692\tmovie\tInterstellar\tInterstellar\t0\t2014\t\\N\t169\tSci-Fi",
+            "tt1000001\tmovie\tCrash\tCrash\t0\t2004\t\\N\t112\tDrama",
+            "tt1000002\tmovie\tCrash\tCrash\t0\t2004\t\\N\t95\tThriller",
+            "tt2000001\tmovie\tDune\tDune\t0\t2021\t\\N\t155\tSci-Fi",
+        ],
+    )
+    ratings_gz = _write_gz_lines(
+        tmp_path / "title.ratings.tsv.gz",
+        [
+            "tconst\taverageRating\tnumVotes",
+            "tt0816692\t8.7\t2100000",
+            "tt1000001\t7.8\t450000",
+            "tt1000002\t5.1\t200",
+            "tt2000001\t8.0\t800000",
+        ],
+    )
+    akas_gz = _write_gz_lines(
+        tmp_path / "title.akas.tsv.gz",
+        [
+            "titleId\tordering\ttitle\tregion\tlanguage\ttypes\tattributes\tisOriginalTitle",
+            "tt2000001\t1\tDune Première Partie\tFR\tfra\t\\N\t\\N\t0",
+        ],
+    )
+    meta_sync_service.import_imdb_basics_file(basics_gz)
+    meta_sync_service.import_imdb_ratings_file(ratings_gz)
+    meta_sync_service.import_imdb_akas_file(akas_gz)
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={
+            "items": [
+                # 0: Match by ID -> 1.0
+                {"imdbId": "tt0816692", "type": "movie"},
+                # 1: Exact title + year -> >= 0.9
+                {"title": "Interstellar", "year": 2014, "type": "movie"},
+                # 2: Homonym with 1-year delta -> lower score (-0.15)
+                {"title": "Interstellar", "year": 2015, "type": "movie"},
+                # 3: Inverted type (movie queried as show by imdbId) -> capped at 0.4
+                {"imdbId": "tt0816692", "type": "show"},
+                # 4: Two tied candidates ("Crash" 2004) -> capped at 0.6
+                {"title": "Crash", "year": 2004, "type": "movie"},
+                # 5: aka_year -> -0.05 vs title_year
+                {"title": "Dune Première Partie", "year": 2021, "type": "movie"},
+            ]
+        },
+    )
+    assert r.status_code == 200
+    res = r.json()["results"]
+
+    # 0: ID match
+    assert res[0]["matchMethod"] == "id"
+    assert res[0]["confidence"] == 1.0
+    assert res[0]["typeMatched"] is True
+    assert res[0]["candidatesCount"] == 1
+
+    # 1: Exact title+year
+    assert res[1]["matchMethod"] == "title_year"
+    assert res[1]["yearDelta"] == 0
+    assert res[1]["titleSimilarity"] == 1.0
+    assert res[1]["typeMatched"] is True
+    assert res[1]["candidatesCount"] == 1
+    assert res[1]["confidence"] >= 0.9
+
+    # 2: 1-year delta reduces score
+    assert res[2]["yearDelta"] == 1
+    assert res[2]["confidence"] < res[1]["confidence"]
+    assert res[2]["confidence"] == pytest.approx(res[1]["confidence"] - 0.15, abs=0.002)
+
+    # 3: Inverted type caps score at 0.4
+    assert res[3]["typeMatched"] is False
+    assert res[3]["confidence"] <= 0.4
+
+    # 4: Two tied candidates cap score at 0.6
+    assert res[4]["candidatesCount"] == 2
+    assert res[4]["confidence"] <= 0.6
+
+    # 5: aka_year costs -0.05 vs exact title_year
+    assert res[5]["matchMethod"] == "aka_year"
+    assert res[5]["confidence"] == pytest.approx(res[1]["confidence"] - 0.05, abs=0.002)
+
+    # /resolve also exposes B1 confidence fields
+    r_res = await api_client.post(
+        "/api/meta/resolve",
+        headers=headers,
+        json={"imdbId": "tt0816692", "type": "movie"},
+    )
+    assert r_res.status_code == 200
+    body = r_res.json()
+    assert body["confidence"] == 1.0
+    assert body["typeMatched"] is True
+    assert body["candidatesCount"] == 1
+
+
+async def test_b2_lookup_extended_ids_and_titles(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    """B2: tvdbId, malId, anilistId, originalTitle, altTitles, unknown ID fallback, empty item."""
+    from app.services import meta_v2_v3_sync_service
+
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0903747\ttvSeries\tBreaking Bad\tBreaking Bad\t0\t2008\t2013\t49\tCrime,Drama",
+            "tt0111161\tmovie\tThe Shawshank Redemption\tThe Shawshank Redemption\t0\t1994\t\\N\t142\tDrama",
+        ],
+    )
+    meta_sync_service.import_imdb_basics_file(basics_gz)
+
+    meta_v2_v3_sync_service.upsert_tvmaze_shows([
+        {
+            "id": 169,
+            "name": "Breaking Bad",
+            "premiered": "2008-01-20",
+            "externals": {"imdb": "tt0903747", "thetvdb": 81189},
+            "rating": {"average": 9.3},
+            "weight": 100,
+            "genres": ["Drama", "Crime"],
+        }
+    ])
+
+    anime_json = tmp_path / "anime_b2.json"
+    anime_json.write_text(
+        json.dumps({
+            "data": [
+                {
+                    "title": "Sousou no Frieren",
+                    "type": "TV",
+                    "episodes": 28,
+                    "animeSeason": {"year": 2023},
+                    "sources": [
+                        "https://myanimelist.net/anime/52991",
+                        "https://anilist.co/anime/154587",
+                    ],
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    meta_v2_v3_sync_service.import_anime_offline_file(anime_json)
+
+    r = await api_client.post(
+        "/api/meta/lookup",
+        headers={"X-API-Key": API_KEY},
+        json={
+            "items": [
+                # 0: tvdbId alone
+                {"tvdbId": 81189, "type": "show"},
+                # 1: malId alone
+                {"malId": 52991, "type": "show"},
+                # 2: anilistId alone
+                {"anilistId": 154587, "type": "show"},
+                # 3: originalTitle used when localized title does not match
+                {"title": "Les Évadés Inconnus", "originalTitle": "The Shawshank Redemption", "year": 1994, "type": "movie"},
+                # 4: altTitles used -> aka_year
+                {"title": "Titre Local Inconnu", "altTitles": ["The Shawshank Redemption"], "year": 1994, "type": "movie"},
+                # 5: Unknown ID falls back to title
+                {"imdbId": "tt9999999", "title": "The Shawshank Redemption", "year": 1994, "type": "movie"},
+                # 6: Empty item -> matched=False without 422 for the batch
+                {},
+            ]
+        },
+    )
+    assert r.status_code == 200
+    res = r.json()["results"]
+    assert len(res) == 7
+
+    assert res[0]["matched"] is True and res[0]["matchMethod"] == "id"
+    assert res[0]["tvdbId"] == 81189 and res[0]["imdbId"] == "tt0903747"
+
+    assert res[1]["matched"] is True and res[1]["matchMethod"] == "id"
+    assert res[1]["malId"] == 52991 and res[1]["anilistId"] == 154587
+
+    assert res[2]["matched"] is True and res[2]["matchMethod"] == "id"
+    assert res[2]["anilistId"] == 154587 and res[2]["malId"] == 52991
+
+    assert res[3]["matched"] is True and res[3]["imdbId"] == "tt0111161"
+    assert res[3]["matchMethod"] == "title_year"
+
+    assert res[4]["matched"] is True and res[4]["imdbId"] == "tt0111161"
+    assert res[4]["matchMethod"] == "aka_year"
+
+    assert res[5]["matched"] is True and res[5]["imdbId"] == "tt0111161"
+    assert res[5]["matchMethod"] == "title_year"
+
+    assert res[6]["matched"] is False and res[6]["matchMethod"] is None
+
+
+@pytest.mark.parametrize(
+    "raw_fr,expected_fr,expected_fr_raw,expected_age",
+    [
+        ("TP", "TP", None, 0),
+        ("U", "TP", None, 0),
+        ("Tous publics", "TP", None, 0),
+        ("0", "TP", None, 0),
+        ("10", "10", None, 10),
+        ("-10", "10", None, 10),
+        ("12", "12", None, 12),
+        ("-12", "12", None, 12),
+        ("16", "16", None, 16),
+        ("18", "18", None, 18),
+        ("WeirdRating", None, "WeirdRating", None),
+    ],
+)
+def test_b5_certification_fr_mapping(raw_fr, expected_fr, expected_fr_raw, expected_age):
+    """B5: closed FR certification mapping table + certFrRaw fallback."""
+    from app.services.meta_certification import normalize_certifications
+
+    res = normalize_certifications(raw_cert_fr=raw_fr)
+    assert res["certFr"] == expected_fr
+    assert res["certFrRaw"] == expected_fr_raw
+    assert res["minAge"] == expected_age
+
+
+@pytest.mark.parametrize(
+    "raw_us,expected_us,expected_us_raw,expected_age",
+    [
+        ("G", "G", None, 0),
+        ("PG", "PG", None, 10),
+        ("PG-13", "PG-13", None, 13),
+        ("R", "R", None, 17),
+        ("NC-17", "NC-17", None, 18),
+        ("TV-Y", "TV-Y", None, 0),
+        ("TV-Y7", "TV-Y7", None, 7),
+        ("TV-G", "TV-G", None, 0),
+        ("TV-PG", "TV-PG", None, 10),
+        ("TV-14", "TV-14", None, 14),
+        ("TV-MA", "TV-MA", None, 17),
+        ("UnknownUS", None, "UnknownUS", None),
+    ],
+)
+def test_b5_certification_us_mapping(raw_us, expected_us, expected_us_raw, expected_age):
+    """B5: closed US certification mapping table + certUsRaw fallback."""
+    from app.services.meta_certification import normalize_certifications
+
+    res = normalize_certifications(raw_cert_us=raw_us)
+    assert res["certUs"] == expected_us
+    assert res["certUsRaw"] == expected_us_raw
+    assert res["minAge"] == expected_age
+
+
+def test_b5_min_age_priority_and_is_adult():
+    """B5: priority isAdult=18 > certFr > certUs > certification."""
+    from app.services.meta_certification import normalize_certifications
+
+    # isAdult forces 18 even if certFr is TP
+    r_adult = normalize_certifications(raw_cert_fr="TP", raw_cert_us="G", is_adult=True)
+    assert r_adult["minAge"] == 18
+
+    # certFr takes priority over certUs
+    r_fr = normalize_certifications(raw_cert_fr="12", raw_cert_us="R")
+    assert r_fr["minAge"] == 12
+
+    # certUs used when certFr missing/unmappable
+    r_us = normalize_certifications(raw_cert_fr="CustomFR", raw_cert_us="PG-13")
+    assert r_us["certFr"] is None and r_us["certFrRaw"] == "CustomFR"
+    assert r_us["minAge"] == 13
+
+
+async def test_b6_lookup_enqueues_missing_tmdb_details_and_enriches_next_call(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    """B6: lookup enqueues missing tmdb_details in background without slowing response; next lookup has certFr."""
+    from app.services import meta_prefetch_service
+
+    meta_prefetch_service.reset_prefetch_state()
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-b6")
+    monkeypatch.setattr(settings, "META_DETAILS_PREFETCH_ENABLED", True)
+    monkeypatch.setattr(settings, "META_DETAILS_PREFETCH_INTERVAL_S", 0.0)
+
+    tmdb_movies_gz = _write_gz_lines(
+        tmp_path / "movie_ids.json.gz",
+        [json.dumps({"id": 27205, "original_title": "Inception", "popularity": 95.0, "adult": False})],
+    )
+    meta_sync_service.import_tmdb_export_file(tmdb_movies_gz, media_type="movie")
+
+    tmdb_route = respx_mock.get("https://api.themoviedb.org/3/movie/27205").respond(
+        200,
+        json={
+            "id": 27205,
+            "title": "Inception",
+            "original_title": "Inception",
+            "release_date": "2010-07-16",
+            "adult": False,
+            "vote_average": 8.4,
+            "vote_count": 35000,
+            "genres": [{"id": 28, "name": "Action"}, {"id": 878, "name": "Science-Fiction"}],
+            "external_ids": {"imdb_id": "tt1375666"},
+            "release_dates": {
+                "results": [
+                    {"iso_3166_1": "FR", "release_dates": [{"certification": "U"}]},
+                    {"iso_3166_1": "US", "release_dates": [{"certification": "PG-13"}]},
+                ]
+            },
+        },
+    )
+
+    headers = {"X-API-Key": API_KEY}
+    r1 = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={"items": [{"tmdbId": 27205, "type": "movie"}]},
+    )
+    assert r1.status_code == 200
+    item1 = r1.json()["results"][0]
+    assert item1["matched"] is True
+    assert item1["detailsPending"] is True
+    assert item1["certFr"] is None
+
+    # Wait for background prefetch task to finish
+    await meta_prefetch_service.wait_prefetch_idle(timeout=5.0)
+    assert tmdb_route.call_count == 1
+
+    # Second lookup returns enriched certFr (normalized U -> TP), minAge, genreList, detailsPending=None
+    r2 = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={"items": [{"tmdbId": 27205, "type": "movie"}]},
+    )
+    assert r2.status_code == 200
+    item2 = r2.json()["results"][0]
+    assert item2["detailsPending"] is None
+    assert item2["certFr"] == "TP"
+    assert item2["certUs"] == "PG-13"
+    assert item2["minAge"] == 0
+    assert item2["genreList"] == ["Action", "Science-Fiction"]
+    meta_prefetch_service.reset_prefetch_state()
+
+
+async def test_b4_resolve_batch_order_isolation_and_limits(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    """B4: /resolve/batch preserves order, isolates invalid items, rejects >50 with 422, counts 1 per item in rate limit."""
+    from app.utils import rate_limit
+
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "META_RATE_LIMIT_PER_MINUTE", 5)
+    rate_limit.meta_rate_limiter.reset()
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0816692\tmovie\tInterstellar\tInterstellar\t0\t2014\t\\N\t169\tSci-Fi",
+            "tt0133093\tmovie\tThe Matrix\tThe Matrix\t0\t1999\t\\N\t136\tAction",
+        ],
+    )
+    meta_sync_service.import_imdb_basics_file(basics_gz)
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.post(
+        "/api/meta/resolve/batch",
+        headers=headers,
+        json={
+            "items": [
+                {"imdbId": "tt0816692", "type": "movie"},
+                {"imdbId": "not-valid-imdb", "type": "movie"},  # invalid item -> ok=False
+                {"imdbId": "tt0133093", "type": "movie"},
+            ],
+            "refresh": False,
+        },
+    )
+    assert r.status_code == 200
+    results = r.json()["results"]
+    assert [x["index"] for x in results] == [0, 1, 2]
+    assert results[0]["ok"] is True and results[0]["data"]["ids"]["imdbId"] == "tt0816692"
+    assert results[1]["ok"] is False and results[1]["error"] and results[1]["data"] is None
+    assert results[2]["ok"] is True and results[2]["data"]["ids"]["imdbId"] == "tt0133093"
+
+    # Rate limit counted 3 hits (1 per item); a 3-item batch now exceeds limit=5 -> 429
+    r_429 = await api_client.post(
+        "/api/meta/resolve/batch",
+        headers=headers,
+        json={"items": [{"title": "A"}, {"title": "B"}, {"title": "C"}]},
+    )
+    assert r_429.status_code == 429
+
+    # > 50 items -> 422
+    monkeypatch.setattr(settings, "META_RATE_LIMIT_PER_MINUTE", 0)
+    r_51 = await api_client.post(
+        "/api/meta/resolve/batch",
+        headers=headers,
+        json={"items": [{"title": f"Movie {i}"} for i in range(51)]},
+    )
+    assert r_51.status_code == 422
+    rate_limit.meta_rate_limiter.reset()
+
+
+async def test_b3_seasons_and_episodes_sorted_cached_and_errors(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    """B3: GET /seasons/{imdbId} & /{seasonNumber} sorted, cached, 404 on unknown, 503 when disabled."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-b3")
+    monkeypatch.setattr(settings, "META_SEASONS_ENABLED", True)
+
+    find_route = respx_mock.get("https://api.themoviedb.org/3/find/tt0903747").respond(
+        200, json={"tv_results": [{"id": 1396}], "movie_results": []},
+    )
+    tv_route = respx_mock.get("https://api.themoviedb.org/3/tv/1396").respond(
+        200,
+        json={
+            "id": 1396,
+            "seasons": [
+                {"season_number": 2, "name": "Saison 2", "overview": "S2", "poster_path": "/s2.jpg", "air_date": "2009-03-08", "episode_count": 13},
+                {"season_number": 1, "name": "Saison 1", "overview": "S1", "poster_path": "/s1.jpg", "air_date": "2008-01-20", "episode_count": 7},
+            ],
+        },
+    )
+    s1_route = respx_mock.get("https://api.themoviedb.org/3/tv/1396/season/1").respond(
+        200,
+        json={
+            "episodes": [
+                {"episode_number": 2, "name": "Cat's in the Bag...", "overview": "Ep2", "still_path": "/e2.jpg", "air_date": "2008-01-27", "runtime": 48, "vote_average": 8.4},
+                {"episode_number": 1, "name": "Pilot", "overview": "Ep1", "still_path": "/e1.jpg", "air_date": "2008-01-20", "runtime": 58, "vote_average": 8.9},
+            ]
+        },
+    )
+    respx_mock.get("https://api.themoviedb.org/3/tv/1396/season/99").respond(404, json={})
+
+    headers = {"X-API-Key": API_KEY}
+    r1 = await api_client.get("/api/meta/seasons/tt0903747?lang=fr", headers=headers)
+    assert r1.status_code == 200
+    seasons = r1.json()["seasons"]
+    assert [s["seasonNumber"] for s in seasons] == [1, 2]
+    assert seasons[0]["posterUrl"] == "https://image.tmdb.org/t/p/w500/s1.jpg"
+    assert "etag" in r1.headers and "max-age=" in r1.headers.get("cache-control", "")
+
+    # Second call served from cache (0 extra upstream calls) + ETag 304 check (B9)
+    r2 = await api_client.get("/api/meta/seasons/tt0903747?lang=fr", headers=headers)
+    assert r2.status_code == 200
+    assert tv_route.call_count == 1 and find_route.call_count == 1
+
+    r_304 = await api_client.get(
+        "/api/meta/seasons/tt0903747?lang=fr",
+        headers={**headers, "If-None-Match": r1.headers["etag"]},
+    )
+    assert r_304.status_code == 304
+
+    # Season episodes sorted + cached
+    re1 = await api_client.get("/api/meta/seasons/tt0903747/1?lang=fr", headers=headers)
+    assert re1.status_code == 200
+    eps = re1.json()["episodes"]
+    assert [e["episodeNumber"] for e in eps] == [1, 2]
+    assert eps[0]["stillUrl"] == "https://image.tmdb.org/t/p/w500/e1.jpg"
+    assert eps[0]["rating"] == 8.9
+    re2 = await api_client.get("/api/meta/seasons/tt0903747/1?lang=fr", headers=headers)
+    assert re2.status_code == 200 and s1_route.call_count == 1
+
+    # Missing season -> 404
+    r404 = await api_client.get("/api/meta/seasons/tt0903747/99?lang=fr", headers=headers)
+    assert r404.status_code == 404
+
+    # Disabled -> 503
+    monkeypatch.setattr(settings, "META_SEASONS_ENABLED", False)
+    r503 = await api_client.get("/api/meta/seasons/tt0903747?lang=fr", headers=headers)
+    assert r503.status_code == 503
+
+
+async def test_b7_b8_b11_cast_crew_genres_trailers_collection(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    """B7/B8/B11: structured cast (sorted by order), crew, genreList, trailers, collection; legacy fields preserved."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-b7")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "omdb-key-b7")
+    monkeypatch.setattr(settings, "THETVDB_API_KEY", "")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "")
+
+    respx_mock.get("https://api.themoviedb.org/3/movie/603").respond(
+        200,
+        json={
+            "id": 603,
+            "title": "Matrix",
+            "original_title": "The Matrix",
+            "release_date": "1999-03-31",
+            "adult": False,
+            "vote_average": 8.2,
+            "vote_count": 25000,
+            "genres": [{"id": 28, "name": "Action"}, {"id": 878, "name": "Science-Fiction"}],
+            "external_ids": {"imdb_id": "tt0133093"},
+            "release_dates": {"results": [{"iso_3166_1": "FR", "release_dates": [{"certification": "12"}]}]},
+            "belongs_to_collection": {
+                "id": 2344,
+                "name": "The Matrix Collection",
+                "poster_path": "/matrix_col.jpg",
+            },
+            "credits": {
+                "cast": [
+                    {"id": 2975, "name": "Laurence Fishburne", "character": "Morpheus", "profile_path": "/lf.jpg", "order": 1},
+                    {"id": 6384, "name": "Keanu Reeves", "character": "Neo", "profile_path": "/kr.jpg", "order": 0},
+                ],
+                "crew": [
+                    {"id": 9340, "name": "Lana Wachowski", "job": "Director", "department": "Directing", "profile_path": "/lw.jpg"},
+                    {"id": 9339, "name": "Lilly Wachowski", "job": "Writer", "department": "Writing", "profile_path": None},
+                    {"id": 9999, "name": "Ignored Gaffer", "job": "Gaffer", "department": "Lighting", "profile_path": None},
+                ],
+            },
+            "videos": {
+                "results": [
+                    {"site": "YouTube", "key": "vKQi3bBA1y8", "name": "Official Trailer", "type": "Trailer", "iso_639_1": "en"},
+                    {"site": "YouTube", "key": "clip123", "name": "Behind the Scenes", "type": "Featurette", "iso_639_1": "en"},
+                ]
+            },
+        },
+    )
+    respx_mock.get("https://www.omdbapi.com/").respond(
+        200,
+        json={
+            "Response": "True",
+            "Title": "The Matrix",
+            "Director": "Lana Wachowski, Lilly Wachowski",
+            "Actors": "Keanu Reeves, Laurence Fishburne",
+            "Rated": "R",
+        },
+    )
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.get("/api/meta/detail?tmdbId=603&type=movie", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+
+    # Historical strings preserved
+    assert body["genres"] == "Action, Science-Fiction"
+    assert body["director"] == "Lana Wachowski, Lilly Wachowski"
+    assert body["actors"] == "Keanu Reeves, Laurence Fishburne"
+
+    # B8 genreList
+    assert body["genreList"] == ["Action", "Science-Fiction"]
+
+    # B7 cast sorted by order + crew filtered
+    assert [c["name"] for c in body["cast"]] == ["Keanu Reeves", "Laurence Fishburne"]
+    assert body["cast"][0]["tmdbPersonId"] == 6384
+    assert body["cast"][0]["profileUrl"] == "https://image.tmdb.org/t/p/w185/kr.jpg"
+    assert [c["job"] for c in body["crew"]] == ["Director", "Writer"]
+
+    # B11 trailers & collection
+    assert len(body["trailers"]) == 1
+    assert body["trailers"][0]["key"] == "vKQi3bBA1y8"
+    assert body["collection"] == {
+        "tmdbId": 2344,
+        "name": "The Matrix Collection",
+        "posterUrl": "https://image.tmdb.org/t/p/w500/matrix_col.jpg",
+    }
+
+    # B9 ETag + 304 on /detail
+    assert "etag" in r.headers and "private, max-age=3600" in r.headers.get("cache-control", "")
+    r304 = await api_client.get(
+        "/api/meta/detail?tmdbId=603&type=movie",
+        headers={**headers, "If-None-Match": r.headers["etag"]},
+    )
+    assert r304.status_code == 304
+
+
+async def test_b9_b10_status_features_api_version_and_etag(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    """B9/B10: /status returns features dict, apiVersion=2, ETag and 304 on If-None-Match."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "META_IMDB_INCLUDE_EPISODES", False)
+    monkeypatch.setattr(settings, "META_JIKAN_ENABLED", False)
+    monkeypatch.setattr(settings, "META_SEASONS_ENABLED", True)
+    monkeypatch.setattr(settings, "META_DETAILS_PREFETCH_ENABLED", True)
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.get("/api/meta/status", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert body["apiVersion"] == 2
+    assert body["features"] == {
+        "episodes": False,
+        "seasons": True,
+        "jikan": False,
+        "omdbProxy": False,
+        "resolveBatch": True,
+        "detailsPrefetch": True,
+    }
+    assert "etag" in r.headers and "private, max-age=60" in r.headers.get("cache-control", "")
+
+    r304 = await api_client.get(
+        "/api/meta/status",
+        headers={**headers, "If-None-Match": r.headers["etag"]},
+    )
+    assert r304.status_code == 304
+
+
+async def test_b12_resolve_wait_short_returns_partial_and_warms_cache(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    """B12: /resolve?wait=short returns immediately with partial=True and fills cache in background."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-b12")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "THETVDB_API_KEY", "")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "")
+
+    tmdb_route = respx_mock.get("https://api.themoviedb.org/3/movie/603").respond(
+        200,
+        json={
+            "id": 603,
+            "title": "Matrix",
+            "original_title": "The Matrix",
+            "release_date": "1999-03-31",
+            "overview": "Un programmeur découvre la Matrice.",
+            "adult": False,
+            "vote_average": 8.2,
+            "vote_count": 25000,
+            "genres": [{"id": 28, "name": "Action"}],
+            "external_ids": {"imdb_id": "tt0133093"},
+            "release_dates": {"results": [{"iso_3166_1": "FR", "release_dates": [{"certification": "12"}]}]},
+        },
+    )
+
+    headers = {"X-API-Key": API_KEY}
+    r1 = await api_client.post(
+        "/api/meta/resolve?wait=short",
+        headers=headers,
+        json={"tmdbId": 603, "type": "movie"},
+    )
+    assert r1.status_code == 200
+    body1 = r1.json()
+    assert body1["partial"] is True
+    assert body1["overview"] is None
+
+    # Allow background warm task to complete
+    await asyncio.sleep(0.2)
+    assert tmdb_route.call_count == 1
+
+    # Second call with wait=short now hits warm cache -> partial=False + overview populated
+    r2 = await api_client.post(
+        "/api/meta/resolve?wait=short",
+        headers=headers,
+        json={"tmdbId": 603, "type": "movie"},
+    )
+    assert r2.status_code == 200
+    body2 = r2.json()
+    assert body2["partial"] is False
+    assert body2["overview"] == "Un programmeur découvre la Matrice."
+    assert body2["certFr"] == "12"
+
+
+# ── Review of the PLAN B implementation (doc 36) ────────────────────────────
+
+
+async def test_seasons_ignores_movie_tmdb_id_for_a_movie_imdb_id(tmp_path, monkeypatch, respx_mock):
+    """B3: an imdbId resolving locally to a *movie* must not feed /tv/{movieId}: go through /find."""
+    from app.services import meta_lookup_service, meta_seasons_service
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-guard")
+
+    async def fake_lookup(_db, items):
+        return [{"tmdbId": 603, "type": "movie", "typeMatched": False}]
+
+    monkeypatch.setattr(meta_lookup_service, "batch_lookup", fake_lookup)
+    find_route = respx_mock.get("https://api.themoviedb.org/3/find/tt0133093").respond(
+        200, json={"tv_results": [{"id": 77777}], "movie_results": [{"id": 603}]},
+    )
+    assert await meta_seasons_service._resolve_tv_tmdb_id("tt0133093", None) == 77777
+    assert find_route.call_count == 1
+
+    async def show_lookup(_db, items):
+        return [{"tmdbId": 1396, "type": "show", "typeMatched": True}]
+
+    monkeypatch.setattr(meta_lookup_service, "batch_lookup", show_lookup)
+    assert await meta_seasons_service._resolve_tv_tmdb_id("tt0903747", None) == 1396
+
+
+async def test_seasons_lang_is_validated(api_client, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_SEASONS_ENABLED", True)
+    headers = {"X-API-Key": API_KEY}
+    for bad in ("francais", "fr_FR", "x" * 40):
+        r = await api_client.get(f"/api/meta/seasons/tt0903747?lang={bad}", headers=headers)
+        assert r.status_code == 422, bad
+        r = await api_client.get(f"/api/meta/seasons/tt0903747/1?lang={bad}", headers=headers)
+        assert r.status_code == 422, bad
+
+
+_MATRIX_EXTRAS_PAYLOAD = {
+    "id": 603,
+    "title": "Matrix",
+    "original_title": "The Matrix",
+    "release_date": "1999-03-31",
+    "adult": False,
+    "genres": [{"id": 28, "name": "Action"}],
+    "external_ids": {"imdb_id": "tt0133093"},
+    "credits": {
+        "cast": [{"id": 6384, "name": "Keanu Reeves", "character": "Neo", "profile_path": "/kr.jpg", "order": 0}],
+        "crew": [{"id": 9340, "name": "Lana Wachowski", "job": "Director", "department": "Directing"}],
+    },
+    "videos": {"results": [{"site": "YouTube", "key": "vKQi3bBA1y8", "name": "Trailer", "type": "Trailer"}]},
+    "belongs_to_collection": {"id": 2344, "name": "The Matrix Collection", "poster_path": "/c.jpg"},
+}
+
+
+async def test_detail_fetches_extras_when_tmdb_detail_row_is_local(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    """B7/B11: a title already in tmdb_details (sync/prefetch) must still get cast/crew/trailers."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-extras")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "THETVDB_API_KEY", "")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "")
+    _seed_tmdb_detail("movie", 603, "Matrix", 1999, "Action")
+
+    route = respx_mock.get("https://api.themoviedb.org/3/movie/603").respond(200, json=_MATRIX_EXTRAS_PAYLOAD)
+    headers = {"X-API-Key": API_KEY}
+
+    # wait=short never blocks on the extras fetch: partial, filled in background.
+    r_short = await api_client.post(
+        "/api/meta/resolve?wait=short", headers=headers, json={"tmdbId": 603, "type": "movie"},
+    )
+    assert r_short.status_code == 200
+    assert r_short.json()["partial"] is True
+    from app.services import meta_proxy_service
+
+    for _ in range(100):  # wait for the background warm task to cache the extras
+        if await asyncio.to_thread(meta_proxy_service._cache_get, "tmdb_extras", "movie:603"):
+            break
+        await asyncio.sleep(0.05)
+
+    r = await api_client.get("/api/meta/detail?tmdbId=603&type=movie", headers=headers)
+    assert r.status_code == 200
+    body = r.json()
+    assert [c["name"] for c in body["cast"]] == ["Keanu Reeves"]
+    assert [c["job"] for c in body["crew"]] == ["Director"]
+    assert body["trailers"][0]["key"] == "vKQi3bBA1y8"
+    assert body["collection"]["tmdbId"] == 2344
+    assert route.call_count == 1  # background warm cached the extras; /detail did not refetch
+
+
+async def test_prefetch_also_caches_extras(tmp_path, monkeypatch, respx_mock):
+    from app.services import meta_prefetch_service, meta_proxy_service
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-prefetch")
+    open_meta_connection().close()  # create schema
+    route = respx_mock.get("https://api.themoviedb.org/3/movie/603").respond(200, json=_MATRIX_EXTRAS_PAYLOAD)
+
+    async with httpx.AsyncClient() as client:
+        await meta_prefetch_service._fetch_one(client, "movie", 603)
+
+    assert route.call_count == 1
+    assert "credits" in route.calls[0].request.url.params["append_to_response"]
+    extras = meta_proxy_service._cache_get("tmdb_extras", "movie:603")
+    assert isinstance(extras, dict)
+    assert extras["cast"][0]["name"] == "Keanu Reeves"
+
+
+async def test_wait_short_schedules_a_single_warm_task_per_key(db_factory, tmp_path, monkeypatch):
+    from app.services import meta_consolidator_service
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-dedupe")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "THETVDB_API_KEY", "")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "")
+    open_meta_connection().close()
+    scheduled: list = []
+
+    def fake_create_background_task(coro, name=None):
+        scheduled.append(name)
+        coro.close()  # never run: the key stays in flight
+
+    monkeypatch.setattr(meta_consolidator_service, "create_background_task", fake_create_background_task)
+    meta_consolidator_service._SHORT_WARM_INFLIGHT.clear()
+    try:
+        for _ in range(3):
+            body = await meta_consolidator_service.resolve_consolidated_media(
+                None, tmdb_id=603, media_type="movie", wait="short",
+            )
+            assert body["partial"] is True
+        assert scheduled == ["meta_resolve_short_warm"]
+    finally:
+        meta_consolidator_service._SHORT_WARM_INFLIGHT.clear()

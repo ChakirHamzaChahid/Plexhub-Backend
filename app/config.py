@@ -390,6 +390,12 @@ class Settings:
     META_JIKAN_ENABLED: bool = (
         os.getenv("META_JIKAN_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
     )
+    # Plan B3/B4/B6: Seasons endpoint, batch resolve concurrency, background tmdb_details prefetch.
+    META_SEASONS_ENABLED: bool = _env_flag_default_true("META_SEASONS_ENABLED")
+    META_DETAILS_PREFETCH_ENABLED: bool = _env_flag_default_true("META_DETAILS_PREFETCH_ENABLED")
+    META_DETAILS_PREFETCH_MAX_QUEUE: int = _safe_int("META_DETAILS_PREFETCH_MAX_QUEUE", 5000)
+    META_DETAILS_PREFETCH_INTERVAL_S: float = _safe_float("META_DETAILS_PREFETCH_INTERVAL_S", 0.15)
+    META_RESOLVE_BATCH_CONCURRENCY: int = _safe_int("META_RESOLVE_BATCH_CONCURRENCY", 8)
     # Backend v3 (Anime offline DB, TVmaze full index, TVDB/OMDb/Fanart cached proxies)
     META_ANIME_SYNC_INTERVAL_HOURS: int = _safe_int("META_ANIME_SYNC_INTERVAL_HOURS", 168)
     META_TVMAZE_SYNC_INTERVAL_HOURS: int = _safe_int("META_TVMAZE_SYNC_INTERVAL_HOURS", 168)

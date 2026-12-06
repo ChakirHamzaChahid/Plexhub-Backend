@@ -1,17 +1,34 @@
 """tests/test_meta_local.py — Local metadata dump importers & /api/meta/* routes (Backend v1)."""
 from __future__ import annotations
 
+import asyncio
 import gzip
 import json
+import sqlite3
 from pathlib import Path
+
+import httpx
+import pytest
 
 from app.config import settings
 from app.db import database as db_module
 from app.models.database import Media
 from app.services import meta_sync_service
+from app.services.meta_local_db import get_meta_db_path, open_meta_connection
 from app.utils.server_id import build_server_id
 
 API_KEY = "test-meta-master-key"
+
+
+@pytest.fixture(autouse=True)
+def _meta_enabled(monkeypatch):
+    """`META_LOCAL_ENABLED` defaults to false (opt-in): enable it for this
+    module's tests unless a test explicitly flips it back, and make sure the
+    process-local single-run guard never leaks between tests."""
+    monkeypatch.setattr(settings, "META_LOCAL_ENABLED", True)
+    meta_sync_service.release_sync()
+    yield
+    meta_sync_service.release_sync()
 
 
 def _write_gz_lines(path: Path, lines: list[str]) -> Path:
@@ -609,3 +626,263 @@ async def test_consolidated_anime_and_tvmaze(
     assert body["sources"]["overview"] == "tvmaze_proxy"
     assert body["backdropUrl"] == "https://s4.anilist.co/frieren-banner.jpg"
     assert body["runtimeMinutes"] == 24
+
+
+# ── Review fixes: opt-in, read-only reads, validation, guard, caps ───────────
+
+
+async def test_meta_disabled_returns_503(api_client, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_LOCAL_ENABLED", False)
+    headers = {"X-API-Key": API_KEY}
+
+    # Auth still runs first: no key -> 401, valid key -> 503 fail-closed.
+    assert (await api_client.get("/api/meta/status")).status_code == 401
+    for method, url in (
+        ("GET", "/api/meta/status"),
+        ("POST", "/api/meta/lookup"),
+        ("GET", "/api/meta/detail?imdbId=tt0133093"),
+        ("GET", "/api/meta/proxy/tvmaze/1"),
+        ("POST", "/api/meta/sync"),
+    ):
+        kwargs = {"json": {"items": [{"title": "x"}]}} if url.endswith("/lookup") else {}
+        r = await api_client.request(method, url, headers=headers, **kwargs)
+        assert r.status_code == 503, (method, url, r.status_code)
+    assert not get_meta_db_path(create_dir=False).exists()
+
+
+def test_meta_disabled_is_the_default():
+    """Opt-in: the env default is "false" (checked on the source because
+    `Settings` reads the env once at import and a local `.env` may override)."""
+    import inspect
+
+    from app import config
+
+    assert 'os.getenv("META_LOCAL_ENABLED", "false")' in inspect.getsource(config)
+
+
+async def test_meta_bad_ids_return_422_without_outbound_call(
+    api_client, tmp_path, monkeypatch, respx_mock,
+):
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-test")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "omdb-key-test")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "fanart-key-test")
+    headers = {"X-API-Key": API_KEY}
+
+    bad = [
+        ("GET", "/api/meta/detail?imdbId=tt12%2F..%2Fx", None),
+        ("GET", "/api/meta/detail?imdbId=nm0000001", None),
+        ("POST", "/api/meta/resolve", {"imdbId": "tt1?x=1"}),
+        ("GET", "/api/meta/episodes/tt12", None),
+        ("GET", "/api/meta/proxy/omdb?imdbId=abc", None),
+        ("GET", "/api/meta/proxy/fanart/movie/603;evil", None),
+        ("GET", "/api/meta/proxy/fanart/show/abc", None),
+    ]
+    for method, url, body in bad:
+        r = await api_client.request(method, url, headers=headers, json=body)
+        assert r.status_code == 422, (url, r.status_code, r.text)
+    # respx_mock has no route: any outbound call would have raised.
+    assert len(respx_mock.calls) == 0
+
+
+async def test_meta_proxy_service_rejects_bad_ids_before_url():
+    from app.services import meta_proxy_service
+    from app.services.meta_proxy_service import MetaProxyError
+
+    with pytest.raises(MetaProxyError) as exc:
+        await meta_proxy_service.proxy_fanart(media_type="movie", media_id="../x")
+    assert exc.value.status_code == 422
+    with pytest.raises(MetaProxyError) as exc:
+        await meta_proxy_service.proxy_omdb(imdb_id="tt1")
+    assert exc.value.status_code == 422
+
+
+async def test_consolidator_skips_find_on_malformed_imdb_id(monkeypatch, respx_mock):
+    from app.services import meta_consolidator_service
+
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-test")
+    out = await meta_consolidator_service._fetch_and_cache_tmdb_detail(
+        media_type="movie", tmdb_id=None, imdb_id="tt1/../../x", title=None, year=None,
+    )
+    assert out is None
+    assert len(respx_mock.calls) == 0
+
+
+async def test_meta_sync_concurrent_returns_409(api_client, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    headers = {"X-API-Key": API_KEY}
+
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def _slow_sync():
+        started.set()
+        await gate.wait()
+        return {"status": "ok"}
+
+    monkeypatch.setattr(meta_sync_service, "run_full_meta_sync", _slow_sync)
+
+    r1 = await api_client.post("/api/meta/sync?scope=v1", headers=headers)
+    assert r1.status_code == 202
+    await asyncio.wait_for(started.wait(), timeout=5)
+    assert meta_sync_service.is_sync_running()
+
+    r2 = await api_client.post("/api/meta/sync?scope=anime", headers=headers)
+    assert r2.status_code == 409
+
+    # A scheduled job is skipped (not run concurrently) while the guard is held.
+    ran = []
+
+    async def _job():
+        ran.append(1)
+
+    assert await meta_sync_service.run_exclusive(_job, name="test") is None
+    assert ran == []
+
+    gate.set()
+    for _ in range(100):
+        if not meta_sync_service.is_sync_running():
+            break
+        await asyncio.sleep(0.01)
+    assert not meta_sync_service.is_sync_running()
+    await meta_sync_service.run_exclusive(_job, name="test")
+    assert ran == [1]
+
+
+async def test_meta_sync_endpoint_requires_master_key(api_client, tmp_path, monkeypatch):
+    """Route guard is `verify_master_key` (per-user keys are refused)."""
+    from app.api import meta as meta_api
+    from app.api.deps import verify_master_key
+
+    route = next(r for r in meta_api.router.routes if r.path.endswith("/sync"))
+    assert any(d.call is verify_master_key for d in route.dependant.dependencies)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    r = await api_client.post("/api/meta/sync", headers={"X-API-Key": "wrong"})
+    assert r.status_code == 401
+
+
+async def test_download_cap_aborts_and_removes_partial(tmp_path, respx_mock):
+    dest = tmp_path / "dump.gz"
+    url_declared = "https://example.invalid/declared.gz"
+    url_chunked = "https://example.invalid/chunked.gz"
+    respx_mock.get(url_declared).respond(200, content=b"x" * 4096)
+
+    async def _agen():
+        for _ in range(8):
+            yield b"y" * 1024
+
+    respx_mock.get(url_chunked).mock(return_value=httpx.Response(200, content=_agen()))
+
+    async with httpx.AsyncClient() as client:
+        with pytest.raises(meta_sync_service.DownloadTooLargeError):
+            await meta_sync_service._download_to_file(client, url_declared, dest, max_bytes=1024)
+        assert not dest.exists()
+        assert not dest.with_suffix(".gz.part").exists()
+
+        with pytest.raises(meta_sync_service.DownloadTooLargeError):
+            await meta_sync_service._download_to_file(client, url_chunked, dest, max_bytes=3000)
+        assert not dest.exists()
+        assert not dest.with_suffix(".gz.part").exists()
+
+        # Under the cap: written normally.
+        await meta_sync_service._download_to_file(client, url_declared, dest, max_bytes=8192)
+        assert dest.read_bytes() == b"x" * 4096
+
+
+def test_anime_json_size_is_bounded(tmp_path, monkeypatch):
+    from app.services import meta_v2_v3_sync_service
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_ANIME_MAX_JSON_MB", 1)
+    big = tmp_path / "anime.json"
+    big.write_bytes(b'{"data": [' + b" " * (1024 * 1024 + 10) + b"]}")
+    with pytest.raises(ValueError):
+        meta_v2_v3_sync_service.import_anime_offline_file(big)
+
+
+@pytest.mark.parametrize("include_episodes", [False, True])
+async def test_full_sync_respects_include_episodes_flag(tmp_path, monkeypatch, include_episodes):
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_IMDB_INCLUDE_EPISODES", include_episodes)
+    requested: list[str] = []
+
+    async def _fake_download(client, url, dest, **kwargs):
+        requested.append(url)
+        raise RuntimeError("offline test")
+
+    monkeypatch.setattr(meta_sync_service, "_download_to_file", _fake_download)
+    await meta_sync_service.run_full_meta_sync()
+
+    assert (meta_sync_service.IMDB_EPISODE_URL in requested) is include_episodes
+    statuses = {s["source"]: s for s in meta_sync_service.get_all_source_statuses()}
+    expected_state = "error" if include_episodes else "disabled"
+    assert statuses["imdb_episodes"]["state"] == expected_state
+
+
+def test_read_connections_are_truly_read_only(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path / "data")
+    db_path = get_meta_db_path(create_dir=False)
+
+    # Missing DB: reads see an empty schema and nothing is created on disk.
+    conn = open_meta_connection(readonly=True)
+    try:
+        assert conn.execute("SELECT COUNT(*) FROM imdb_titles").fetchone()[0] == 0
+    finally:
+        conn.close()
+    assert not db_path.exists()
+    assert meta_sync_service.get_all_source_statuses()  # seeded idle rows, in memory
+    assert not db_path.exists()
+
+    # Existing DB: the read connection cannot write.
+    open_meta_connection().close()  # write path creates the schema
+    assert db_path.exists()
+    conn = open_meta_connection(readonly=True)
+    try:
+        with pytest.raises(sqlite3.OperationalError):
+            conn.execute(
+                "INSERT INTO meta_source_status (source, state, row_count) VALUES ('x', 'idle', 0)"
+            )
+    finally:
+        conn.close()
+
+
+async def test_omdb_proxy_uses_shared_omdb_budget(api_client, tmp_path, monkeypatch, respx_mock):
+    from app.services.omdb_service import omdb_service
+
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "omdb-key-test")
+    monkeypatch.setattr(settings, "OMDB_DAILY_LIMIT", 10)
+    monkeypatch.setattr(omdb_service, "real_request_count", 9)
+    headers = {"X-API-Key": API_KEY}
+    route = respx_mock.get("https://www.omdbapi.com/").respond(
+        200, json={"Title": "X", "Response": "True"}
+    )
+
+    r1 = await api_client.get("/api/meta/proxy/omdb?imdbId=tt0000001", headers=headers)
+    assert r1.status_code == 200
+    assert omdb_service.real_request_count == 10  # charged to the shared budget
+
+    r2 = await api_client.get("/api/meta/proxy/omdb?imdbId=tt0000002", headers=headers)
+    assert r2.status_code == 429
+    assert route.call_count == 1
+    # Cache hits never consume the budget.
+    r3 = await api_client.get("/api/meta/proxy/omdb?imdbId=tt0000001", headers=headers)
+    assert r3.status_code == 200 and r3.json()["cached"] is True
+
+
+async def test_meta_rate_limit_per_key(api_client, tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_RATE_LIMIT_PER_MINUTE", 2)
+    headers = {"X-API-Key": API_KEY}
+    assert (await api_client.get("/api/meta/status", headers=headers)).status_code == 200
+    assert (await api_client.get("/api/meta/status", headers=headers)).status_code == 200
+    r = await api_client.get("/api/meta/status", headers=headers)
+    assert r.status_code == 429
+    assert int(r.headers["Retry-After"]) >= 1

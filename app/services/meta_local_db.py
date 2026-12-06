@@ -37,24 +37,46 @@ def normalize_meta_title(title: str | None) -> str:
     return _NON_ALNUM_RE.sub(" ", folded.lower()).strip()
 
 
-def get_meta_db_path() -> Path:
+def get_meta_db_path(*, create_dir: bool = True) -> Path:
     data_dir = Path(settings.DATA_DIR)
-    data_dir.mkdir(parents=True, exist_ok=True)
+    if create_dir:
+        data_dir.mkdir(parents=True, exist_ok=True)
     return data_dir / "meta_local.db"
 
 
 def open_meta_connection(*, readonly: bool = False) -> sqlite3.Connection:
+    """Open `meta_local.db`.
+
+    - ``readonly=True`` (every API read path): SQLite URI ``mode=ro`` — the
+      connection cannot write, no schema setup, no ``INSERT OR IGNORE``. If the
+      file does not exist yet (no sync has ever run), an in-memory connection
+      carrying the empty schema is returned instead, so readers see empty
+      tables and nothing is created on disk.
+    - ``readonly=False`` (sync / cache-write paths only): read-write
+      connection, schema ensured (idempotent DDL + status seed rows).
+    """
+    if readonly:
+        db_path = get_meta_db_path(create_dir=False)
+        if db_path.exists():
+            conn = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0,
+            )
+        else:
+            conn = sqlite3.connect(":memory:")
+            ensure_schema(conn)
+        conn.row_factory = sqlite3.Row
+        return conn
+
     db_path = get_meta_db_path()
-    if readonly and db_path.exists():
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30.0)
-    else:
-        conn = sqlite3.connect(str(db_path), timeout=30.0)
-        ensure_schema(conn)
+    conn = sqlite3.connect(str(db_path), timeout=30.0)
+    ensure_schema(conn)
     conn.row_factory = sqlite3.Row
     return conn
 
 
 def ensure_schema(conn: sqlite3.Connection) -> None:
+    """Idempotent DDL + status seed rows. Write/sync paths ONLY (or the
+    throwaway in-memory connection of a read on a not-yet-created DB)."""
     conn.execute("PRAGMA journal_mode=WAL")
     conn.execute("PRAGMA synchronous=NORMAL")
     conn.executescript(

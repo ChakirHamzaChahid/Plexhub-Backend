@@ -19,7 +19,8 @@ from sqlalchemy import select
 from app.config import settings
 from app.models.database import JellyfinMediaItem, Media, PlexMediaItem
 from app.services.meta_local_db import ensure_schema, normalize_meta_title, open_meta_connection
-from app.services.meta_sync_service import _download_to_file, _set_source_status
+from app.services.meta_sync_service import _download_to_file, safe_error
+from app.services.meta_sync_service import aset_source_status as _aset_status
 from app.utils.time import now_ms
 
 logger = logging.getLogger("plexhub.meta_v2_v3")
@@ -35,6 +36,20 @@ _MAL_RE = re.compile(r"myanimelist\.net/anime/(\d+)")
 _ANILIST_RE = re.compile(r"anilist\.co/anime/(\d+)")
 _KITSU_RE = re.compile(r"kitsu\.(?:io|app)/anime/(\d+)")
 _ANIDB_RE = re.compile(r"anidb\.net/anime/(\d+)")
+
+
+_COUNTABLE_TABLES = frozenset({"tmdb_details", "tvmaze_shows"})
+
+
+def _count_rows(table: str) -> int:
+    """Sync row count (call via `asyncio.to_thread`); read-only connection."""
+    if table not in _COUNTABLE_TABLES:
+        raise ValueError(f"unexpected table {table!r}")
+    conn = open_meta_connection(readonly=True)
+    try:
+        return int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+    finally:
+        conn.close()
 
 
 # ── Backend v2: TMDb library details (FR/US certifications) ──────────────────
@@ -156,7 +171,7 @@ async def _collect_missing_library_tmdb_ids(session_factory, *, limit: int) -> l
     cutoff = now_ms() - ttl_ms
 
     def _filter_stale() -> list[tuple[str, int]]:
-        conn = open_meta_connection()
+        conn = open_meta_connection(readonly=True)
         try:
             fresh = {
                 (r["media_type"], int(r["tmdb_id"]))
@@ -182,16 +197,12 @@ async def sync_tmdb_library_details(
         return {"status": "disabled"}
 
     limit = batch_size or settings.META_TMDB_DETAIL_BATCH_SIZE
-    _set_source_status("tmdb_details", state="updating")
+    await _aset_status("tmdb_details", state="updating")
     try:
         targets = await _collect_missing_library_tmdb_ids(session_factory, limit=limit)
         if not targets:
-            conn = open_meta_connection()
-            try:
-                total = conn.execute("SELECT COUNT(*) FROM tmdb_details").fetchone()[0]
-            finally:
-                conn.close()
-            _set_source_status(
+            total = await asyncio.to_thread(_count_rows, "tmdb_details")
+            await _aset_status(
                 "tmdb_details",
                 state="idle",
                 file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -247,7 +258,7 @@ async def sync_tmdb_library_details(
                 conn.close()
 
         total = await asyncio.to_thread(_save_rows)
-        _set_source_status(
+        await _aset_status(
             "tmdb_details",
             state="idle",
             file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -257,8 +268,8 @@ async def sync_tmdb_library_details(
         logger.info("Meta v2 tmdb_details: fetched=%d total=%d", len(fetched_rows), total)
         return {"status": "ok", "fetched": len(fetched_rows), "total": total}
     except Exception as exc:
-        _set_source_status("tmdb_details", state="error", error=str(exc))
-        return {"status": "error", "error": str(exc)}
+        await _aset_status("tmdb_details", state="error", error=safe_error(exc))
+        return {"status": "error", "error": safe_error(exc)}
 
 
 # ── Backend v3: anime-offline-database ───────────────────────────────────────
@@ -280,9 +291,20 @@ def _extract_anime_ids(sources: list[Any]) -> tuple[Optional[int], Optional[int]
     return mal_id, anilist_id, kitsu_id, anidb_id
 
 
+def _anime_max_bytes() -> int:
+    return max(1, settings.META_ANIME_MAX_JSON_MB) * 1024 * 1024
+
+
 def import_anime_offline_file(json_path: Path) -> int:
-    """Import `anime-offline-database-minified.json` into `anime_entries`."""
-    payload = json.loads(json_path.read_text(encoding="utf-8"))
+    """Import `anime-offline-database-minified.json` into `anime_entries`.
+
+    Sync (run via `asyncio.to_thread`). The whole JSON is parsed in memory, so
+    its size is bounded by `META_ANIME_MAX_JSON_MB` before reading."""
+    size = json_path.stat().st_size
+    if size > _anime_max_bytes():
+        raise ValueError(f"anime JSON too large ({size} > {_anime_max_bytes()} bytes)")
+    with json_path.open("r", encoding="utf-8") as fh:
+        payload = json.load(fh)
     entries = payload.get("data") if isinstance(payload, dict) else []
     if not isinstance(entries, list):
         return 0
@@ -336,13 +358,15 @@ async def sync_anime_offline() -> dict[str, Any]:
     if not settings.META_LOCAL_ENABLED:
         return {"status": "disabled"}
 
-    _set_source_status("anime_offline", state="updating")
+    await _aset_status("anime_offline", state="updating")
     tmp_path = Path(settings.DATA_DIR) / "meta_tmp" / "anime-offline-database.json"
     try:
         async with httpx.AsyncClient(timeout=120.0, follow_redirects=True) as client:
-            await _download_to_file(client, ANIME_OFFLINE_URL, tmp_path)
+            await _download_to_file(
+                client, ANIME_OFFLINE_URL, tmp_path, max_bytes=_anime_max_bytes(),
+            )
         count = await asyncio.to_thread(import_anime_offline_file, tmp_path)
-        _set_source_status(
+        await _aset_status(
             "anime_offline",
             state="idle",
             file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -352,11 +376,11 @@ async def sync_anime_offline() -> dict[str, Any]:
         logger.info("Meta v3 anime_offline: imported %d entries", count)
         return {"status": "ok", "count": count}
     except Exception as exc:
-        logger.warning("Meta v3 anime_offline failed: %s", exc)
-        _set_source_status("anime_offline", state="error", error=str(exc))
-        return {"status": "error", "error": str(exc)}
+        logger.warning("Meta v3 anime_offline failed: %s", safe_error(exc))
+        await _aset_status("anime_offline", state="error", error=safe_error(exc))
+        return {"status": "error", "error": safe_error(exc)}
     finally:
-        tmp_path.unlink(missing_ok=True)
+        await asyncio.to_thread(tmp_path.unlink, missing_ok=True)
 
 
 # ── Backend v3: TVmaze full index ────────────────────────────────────────────
@@ -423,7 +447,7 @@ async def sync_tvmaze_index(*, max_pages: Optional[int] = None) -> dict[str, Any
         return {"status": "disabled"}
 
     limit_pages = max_pages or settings.META_TVMAZE_MAX_PAGES
-    _set_source_status("tvmaze", state="updating")
+    await _aset_status("tvmaze", state="updating")
     imported = 0
     try:
         async with httpx.AsyncClient(timeout=30.0, follow_redirects=True) as client:
@@ -440,12 +464,8 @@ async def sync_tvmaze_index(*, max_pages: Optional[int] = None) -> dict[str, Any
                     break
                 imported += await asyncio.to_thread(upsert_tvmaze_shows, shows)
 
-        conn = open_meta_connection()
-        try:
-            total = conn.execute("SELECT COUNT(*) FROM tvmaze_shows").fetchone()[0]
-        finally:
-            conn.close()
-        _set_source_status(
+        total = await asyncio.to_thread(_count_rows, "tvmaze_shows")
+        await _aset_status(
             "tvmaze",
             state="idle",
             file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -455,6 +475,6 @@ async def sync_tvmaze_index(*, max_pages: Optional[int] = None) -> dict[str, Any
         logger.info("Meta v3 tvmaze: imported=%d total=%d", imported, total)
         return {"status": "ok", "imported": imported, "total": total}
     except Exception as exc:
-        logger.warning("Meta v3 tvmaze failed: %s", exc)
-        _set_source_status("tvmaze", state="error", error=str(exc))
-        return {"status": "error", "error": str(exc)}
+        logger.warning("Meta v3 tvmaze failed: %s", safe_error(exc))
+        await _aset_status("tvmaze", state="error", error=safe_error(exc))
+        return {"status": "error", "error": safe_error(exc)}

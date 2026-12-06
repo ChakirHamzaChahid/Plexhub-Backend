@@ -361,10 +361,19 @@ class Settings:
     JELLYFIN_PROBE_TIMEOUT: int = _safe_int("JELLYFIN_PROBE_TIMEOUT", 10)
     JELLYFIN_SYNC_INTERVAL_HOURS: int = _safe_int("JELLYFIN_SYNC_INTERVAL_HOURS", 0)
 
-    # --- Base locale de métadonnées (/api/meta/lookup, /api/meta/status) ----
+    # --- Base locale de métadonnées (/api/meta/*) ----------------------------
+    # Opt-in (défaut false) : désactivé, toutes les routes /api/meta/* répondent
+    # 503 (fail-closed, même convention que DAV) et aucun job de synchro n'est
+    # planifié.
     META_LOCAL_ENABLED: bool = (
-        os.getenv("META_LOCAL_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+        os.getenv("META_LOCAL_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
     )
+    # Limite par clé API (fenêtre glissante 60 s) sur /api/meta/* ; <= 0 désactive.
+    META_RATE_LIMIT_PER_MINUTE: int = _safe_int("META_RATE_LIMIT_PER_MINUTE", 300)
+    # Taille max d'un dump téléchargé par la synchro (IMDb/TMDb/anime) ; abandon au-delà.
+    META_SYNC_MAX_DOWNLOAD_MB: int = _safe_int("META_SYNC_MAX_DOWNLOAD_MB", 1024)
+    # Taille max du JSON anime-offline-database (chargé entièrement en mémoire).
+    META_ANIME_MAX_JSON_MB: int = _safe_int("META_ANIME_MAX_JSON_MB", 128)
     META_LOCAL_SYNC_INTERVAL_HOURS: int = _safe_int("META_LOCAL_SYNC_INTERVAL_HOURS", 24)
     META_IMDB_INCLUDE_EPISODES: bool = (
         os.getenv("META_IMDB_INCLUDE_EPISODES", "false").strip().lower() in ("1", "true", "yes", "on")

@@ -11,6 +11,13 @@ Document de référence pour **PlexHubTV** (client Android TV) afin de consommer
 - Aucune authentification supplémentaire n'est requise pour `/api/meta/lookup`, `/api/meta/resolve`, `/api/meta/detail`, `/api/meta/episodes/{imdbId}`, `/api/meta/status` et `/api/meta/proxy/*`.
 - Seul `POST /api/meta/sync` est réservé à l'opérateur (clé maître).
 
+### Activation & codes d'erreur
+
+- **Opt-in** : `META_LOCAL_ENABLED=false` par défaut. Tant qu'il n'est pas passé à `true`, **toutes** les routes `/api/meta/*` répondent **503** (fail-closed, même convention que `/dav`) après l'authentification (sans clé → 401), et aucun job de synchro n'est planifié. L'app doit traiter un 503 comme « Backend sans base locale » et retomber sur son flux TMDb/OMDb direct.
+- **429** : limite par clé API, fenêtre glissante de 60 s (`META_RATE_LIMIT_PER_MINUTE`, défaut 300, `<= 0` désactive). En-tête `Retry-After` (secondes). Le proxy OMDb renvoie aussi 429 quand le **budget OMDb quotidien partagé** (`OMDB_DAILY_LIMIT`, le même compteur que l'enrichissement) est épuisé ; les réponses en cache ne le consomment pas.
+- **422** : `imdbId` doit respecter `^tt\d{5,10}$` (`/resolve`, `/detail`, `/episodes/{imdbId}`, `/proxy/omdb`) ; l'id Fanart.tv doit être numérique ou un `imdbId` (`/proxy/fanart/{type}/{id}`). Rejet avant tout appel externe. (`/lookup` reste tolérant : `imdb://tt…` ou chiffres seuls sont normalisés, sans appel externe.)
+- **409** : `POST /api/meta/sync` alors qu'une synchro (manuelle ou planifiée) tourne déjà.
+
 ---
 
 ## 2. Vue d'ensemble des endpoints
@@ -179,7 +186,7 @@ Utilisé pour récupérer **l'ensemble des informations consolidées d'un média
 ## 5. Autres endpoints utiles
 
 ### `GET /api/meta/episodes/{imdbId}`
-Renvoie les épisodes connus dans `imdb_episodes` :
+Renvoie les épisodes connus dans `imdb_episodes`. Le dump IMDb des épisodes n'est importé que si `META_IMDB_INCLUDE_EPISODES=true` (défaut `false` : la source `imdb_episodes` apparaît alors en `state: "disabled"` dans `/api/meta/status` et la liste est vide) :
 ```json
 {
   "imdbId": "tt0903747",

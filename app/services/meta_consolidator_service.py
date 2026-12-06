@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.config import settings
 from app.services import meta_lookup_service, meta_proxy_service
 from app.services.meta_local_db import ensure_schema, open_meta_connection
+from app.services.meta_proxy_service import IMDB_ID_RE
 from app.services.meta_v2_v3_sync_service import TMDB_API_BASE, _parse_tmdb_detail_row
 
 logger = logging.getLogger("plexhub.meta_consolidator")
@@ -79,7 +80,12 @@ async def _fetch_and_cache_tmdb_detail(
         resolved_type = media_type if media_type in ("movie", "show") else None
         resolved_id = tmdb_id
 
-        # 1. Resolve tmdb_id via /find/{imdb_id} if missing
+        # 1. Resolve tmdb_id via /find/{imdb_id} if missing — strict format
+        # check BEFORE the id is interpolated into the URL path.
+        if imdb_id:
+            imdb_id = imdb_id.strip().lower()
+            if not IMDB_ID_RE.fullmatch(imdb_id):
+                imdb_id = None
         if resolved_id is None and imdb_id:
             try:
                 r = await client.get(
@@ -171,7 +177,7 @@ async def _fetch_and_cache_tmdb_detail(
 def _read_tmdb_detail_local(tmdb_id: Optional[int], media_type: Optional[str]) -> Optional[dict[str, Any]]:
     if tmdb_id is None:
         return None
-    conn = open_meta_connection()
+    conn = open_meta_connection(readonly=True)
     try:
         types = (media_type,) if media_type in ("movie", "show") else ("movie", "show")
         ph = ",".join("?" for _ in types)

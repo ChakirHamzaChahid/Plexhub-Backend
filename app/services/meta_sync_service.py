@@ -22,7 +22,6 @@ import httpx
 
 from app.config import settings
 from app.services.meta_local_db import (
-    SOURCES,
     ensure_schema,
     normalize_meta_title,
     open_meta_connection,
@@ -47,6 +46,58 @@ _ALLOWED_IMDB_TYPES = frozenset({
     "tvSpecial",
 })
 _BATCH_SIZE = 10_000
+_DOWNLOAD_CHUNK = 1024 * 256
+
+
+class DownloadTooLargeError(Exception):
+    """A dump exceeded its configured byte cap; the partial file is deleted."""
+
+
+# ── Single-run guard (manual endpoint + scheduled jobs) ──────────────────────
+# Every meta sync (v1 dumps, TMDb details, anime, TVmaze) writes meta_local.db;
+# they must never overlap. Process-local flag, same model as
+# `enrichment_backfill_worker._running`: `try_claim_sync()` never awaits, so a
+# check-then-set cannot interleave on the single event loop.
+_sync_running: bool = False
+
+
+def is_sync_running() -> bool:
+    return _sync_running
+
+
+def try_claim_sync() -> bool:
+    global _sync_running
+    if _sync_running:
+        return False
+    _sync_running = True
+    return True
+
+
+def release_sync() -> None:
+    global _sync_running
+    _sync_running = False
+
+
+async def run_exclusive(job, *, name: str) -> Optional[Any]:
+    """Run ``await job()`` under the single-run guard; skip (``None``) if a
+    meta sync is already running. Used by the scheduled jobs."""
+    if not try_claim_sync():
+        logger.info("Meta sync %s skipped: another meta sync is running", name)
+        return None
+    try:
+        return await job()
+    finally:
+        release_sync()
+
+
+def safe_error(exc: BaseException) -> str:
+    """Error text safe to persist / expose via /api/meta/status: httpx errors
+    embed the request URL (and thus `api_key=` query params) in `str(exc)`."""
+    if isinstance(exc, httpx.HTTPStatusError):
+        return f"HTTP {exc.response.status_code}"
+    if isinstance(exc, httpx.HTTPError):
+        return type(exc).__name__
+    return str(exc)[:300]
 
 
 def _set_source_status(
@@ -82,8 +133,14 @@ def _set_source_status(
         conn.close()
 
 
+async def aset_source_status(source: str, **kwargs: Any) -> None:
+    """Async wrapper: the sqlite3 write runs off the event loop."""
+    await asyncio.to_thread(_set_source_status, source, **kwargs)
+
+
 def get_all_source_statuses() -> list[dict[str, Any]]:
-    conn = open_meta_connection()
+    """Sync (call via `asyncio.to_thread`). Read-only connection."""
+    conn = open_meta_connection(readonly=True)
     try:
         rows = conn.execute(
             "SELECT source, state, last_updated_at, file_date, row_count, error "
@@ -104,17 +161,49 @@ def get_all_source_statuses() -> list[dict[str, Any]]:
         conn.close()
 
 
-async def _download_to_file(client: httpx.AsyncClient, url: str, dest: Path) -> Optional[str]:
-    """Stream *url* to *dest*. Returns Last-Modified header (or None) or raises."""
-    dest.parent.mkdir(parents=True, exist_ok=True)
+def _max_download_bytes() -> int:
+    return max(1, settings.META_SYNC_MAX_DOWNLOAD_MB) * 1024 * 1024
+
+
+async def _download_to_file(
+    client: httpx.AsyncClient,
+    url: str,
+    dest: Path,
+    *,
+    max_bytes: Optional[int] = None,
+) -> Optional[str]:
+    """Stream *url* to *dest*, aborting once more than *max_bytes* arrive
+    (default `META_SYNC_MAX_DOWNLOAD_MB`). Returns Last-Modified (or None) or
+    raises (`DownloadTooLargeError` on overflow; the `.part` file is removed).
+
+    Source URLs are hard-coded module constants (IMDb / TMDb / GitHub), never
+    configurable, so redirect targets are not SSRF-vetted here."""
+    cap = _max_download_bytes() if max_bytes is None else max_bytes
+    await asyncio.to_thread(dest.parent.mkdir, parents=True, exist_ok=True)
     tmp = dest.with_suffix(dest.suffix + ".part")
-    async with client.stream("GET", url) as resp:
-        resp.raise_for_status()
-        last_mod = resp.headers.get("Last-Modified")
-        with tmp.open("wb") as fh:
-            async for chunk in resp.aiter_bytes(chunk_size=1024 * 256):
-                fh.write(chunk)
-    tmp.replace(dest)
+    try:
+        async with client.stream("GET", url) as resp:
+            resp.raise_for_status()
+            declared = resp.headers.get("Content-Length")
+            if declared and declared.isdigit() and int(declared) > cap:
+                raise DownloadTooLargeError(
+                    f"download exceeds cap ({int(declared)} > {cap} bytes)"
+                )
+            last_mod = resp.headers.get("Last-Modified")
+            received = 0
+            fh = await asyncio.to_thread(tmp.open, "wb")
+            try:
+                async for chunk in resp.aiter_bytes(chunk_size=_DOWNLOAD_CHUNK):
+                    received += len(chunk)
+                    if received > cap:
+                        raise DownloadTooLargeError(f"download exceeds cap ({cap} bytes)")
+                    await asyncio.to_thread(fh.write, chunk)
+            finally:
+                await asyncio.to_thread(fh.close)
+        await asyncio.to_thread(tmp.replace, dest)
+    except BaseException:
+        await asyncio.to_thread(tmp.unlink, missing_ok=True)
+        raise
     return last_mod
 
 
@@ -142,8 +231,9 @@ def import_imdb_basics_file(gz_path: Path, *, include_episodes: bool = False) ->
 
         # Preserve existing ratings if already present
         ratings_map_exists = conn.execute(
-            "SELECT COUNT(*) FROM imdb_titles WHERE rating IS NOT NULL"
-        ).fetchone()[0] > 0
+            "SELECT 1 FROM imdb_titles WHERE rating IS NOT NULL LIMIT 1"
+        ).fetchone() is not None
+        conn.commit()
 
         batch: list[tuple] = []
         count = 0
@@ -174,6 +264,9 @@ def import_imdb_basics_file(gz_path: Path, *, include_episodes: bool = False) ->
                         "VALUES (?, ?, ?, ?, ?, ?, ?)",
                         batch,
                     )
+                    # Staging table is invisible to readers: commit per batch
+                    # to keep transactions (and the WAL) short.
+                    conn.commit()
                     count += len(batch)
                     batch.clear()
         if batch:
@@ -234,6 +327,7 @@ def import_imdb_ratings_file(gz_path: Path) -> int:
                         "INSERT OR IGNORE INTO imdb_ratings_tmp (tconst, rating, votes) VALUES (?, ?, ?)",
                         batch,
                     )
+                    conn.commit()  # TEMP table: per-batch commit
                     count += len(batch)
                     batch.clear()
         if batch:
@@ -348,6 +442,7 @@ def import_imdb_episodes_file(gz_path: Path) -> int:
                         "(tconst, parent_tconst, season_number, episode_number) VALUES (?, ?, ?, ?)",
                         batch,
                     )
+                    conn.commit()  # staging table: per-batch commit
                     count += len(batch)
                     batch.clear()
         if batch:
@@ -423,6 +518,7 @@ def import_imdb_akas_file(gz_path: Path, *, regions: Optional[set[str]] = None) 
                         "VALUES (?, ?, ?, ?, ?, ?)",
                         batch,
                     )
+                    conn.commit()  # staging table: per-batch commit
                     count += len(batch)
                     batch.clear()
         if batch:
@@ -454,7 +550,7 @@ async def _sync_tmdb_export(
     prefix: str,
     media_type: str,
 ) -> None:
-    _set_source_status(source_key, state="updating")
+    await aset_source_status(source_key, state="updating")
     today = datetime.now(timezone.utc).date()
     downloaded_date: Optional[str] = None
     dest = tmp_dir / f"{source_key}.json.gz"
@@ -471,17 +567,17 @@ async def _sync_tmdb_export(
         except Exception as exc:
             last_err = exc
     if downloaded_date is None:
-        _set_source_status(source_key, state="error", error=str(last_err or "download failed"))
+        await aset_source_status(source_key, state="error", error=safe_error(last_err) if last_err else "download failed")
         return
 
     try:
         count = await asyncio.to_thread(import_tmdb_export_file, dest, media_type=media_type)
-        _set_source_status(source_key, state="idle", file_date=downloaded_date, row_count=count, error=None)
+        await aset_source_status(source_key, state="idle", file_date=downloaded_date, row_count=count, error=None)
         logger.info("Meta sync %s: imported %d rows (date=%s)", source_key, count, downloaded_date)
     except Exception as exc:
-        _set_source_status(source_key, state="error", error=str(exc))
+        await aset_source_status(source_key, state="error", error=safe_error(exc))
     finally:
-        dest.unlink(missing_ok=True)
+        await asyncio.to_thread(dest.unlink, missing_ok=True)
 
 
 async def run_full_meta_sync() -> dict[str, Any]:
@@ -490,17 +586,17 @@ async def run_full_meta_sync() -> dict[str, Any]:
         return {"status": "disabled"}
 
     tmp_dir = Path(settings.DATA_DIR) / "meta_tmp"
-    tmp_dir.mkdir(parents=True, exist_ok=True)
+    await asyncio.to_thread(tmp_dir.mkdir, parents=True, exist_ok=True)
     include_ep = settings.META_IMDB_INCLUDE_EPISODES
 
     async with httpx.AsyncClient(timeout=httpx.Timeout(connect=15.0, read=120.0, write=15.0, pool=15.0), follow_redirects=True) as client:
         # 1. IMDb basics
-        _set_source_status("imdb_basics", state="updating")
+        await aset_source_status("imdb_basics", state="updating")
         basics_path = tmp_dir / "title.basics.tsv.gz"
         try:
             await _download_to_file(client, IMDB_BASICS_URL, basics_path)
             b_count = await asyncio.to_thread(import_imdb_basics_file, basics_path, include_episodes=include_ep)
-            _set_source_status(
+            await aset_source_status(
                 "imdb_basics",
                 state="idle",
                 file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -509,18 +605,18 @@ async def run_full_meta_sync() -> dict[str, Any]:
             )
             logger.info("Meta sync imdb_basics: imported %d rows", b_count)
         except Exception as exc:
-            logger.warning("Meta sync imdb_basics failed: %s", exc)
-            _set_source_status("imdb_basics", state="error", error=str(exc))
+            logger.warning("Meta sync imdb_basics failed: %s", safe_error(exc))
+            await aset_source_status("imdb_basics", state="error", error=safe_error(exc))
         finally:
-            basics_path.unlink(missing_ok=True)
+            await asyncio.to_thread(basics_path.unlink, missing_ok=True)
 
         # 2. IMDb ratings
-        _set_source_status("imdb_ratings", state="updating")
+        await aset_source_status("imdb_ratings", state="updating")
         ratings_path = tmp_dir / "title.ratings.tsv.gz"
         try:
             await _download_to_file(client, IMDB_RATINGS_URL, ratings_path)
             r_count = await asyncio.to_thread(import_imdb_ratings_file, ratings_path)
-            _set_source_status(
+            await aset_source_status(
                 "imdb_ratings",
                 state="idle",
                 file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -529,38 +625,42 @@ async def run_full_meta_sync() -> dict[str, Any]:
             )
             logger.info("Meta sync imdb_ratings: processed %d rows", r_count)
         except Exception as exc:
-            logger.warning("Meta sync imdb_ratings failed: %s", exc)
-            _set_source_status("imdb_ratings", state="error", error=str(exc))
+            logger.warning("Meta sync imdb_ratings failed: %s", safe_error(exc))
+            await aset_source_status("imdb_ratings", state="error", error=safe_error(exc))
         finally:
-            ratings_path.unlink(missing_ok=True)
+            await asyncio.to_thread(ratings_path.unlink, missing_ok=True)
 
-        # 3. IMDb episodes
-        _set_source_status("imdb_episodes", state="updating")
-        episodes_path = tmp_dir / "title.episode.tsv.gz"
-        try:
-            await _download_to_file(client, IMDB_EPISODE_URL, episodes_path)
-            e_count = await asyncio.to_thread(import_imdb_episodes_file, episodes_path)
-            _set_source_status(
-                "imdb_episodes",
-                state="idle",
-                file_date=datetime.now(timezone.utc).date().isoformat(),
-                row_count=e_count,
-                error=None,
-            )
-            logger.info("Meta sync imdb_episodes: imported %d rows", e_count)
-        except Exception as exc:
-            logger.warning("Meta sync imdb_episodes failed: %s", exc)
-            _set_source_status("imdb_episodes", state="error", error=str(exc))
-        finally:
-            episodes_path.unlink(missing_ok=True)
+        # 3. IMDb episodes — opt-in (META_IMDB_INCLUDE_EPISODES): the dump is
+        # large and only feeds GET /api/meta/episodes/{imdbId}.
+        if include_ep:
+            await aset_source_status("imdb_episodes", state="updating")
+            episodes_path = tmp_dir / "title.episode.tsv.gz"
+            try:
+                await _download_to_file(client, IMDB_EPISODE_URL, episodes_path)
+                e_count = await asyncio.to_thread(import_imdb_episodes_file, episodes_path)
+                await aset_source_status(
+                    "imdb_episodes",
+                    state="idle",
+                    file_date=datetime.now(timezone.utc).date().isoformat(),
+                    row_count=e_count,
+                    error=None,
+                )
+                logger.info("Meta sync imdb_episodes: imported %d rows", e_count)
+            except Exception as exc:
+                logger.warning("Meta sync imdb_episodes failed: %s", safe_error(exc))
+                await aset_source_status("imdb_episodes", state="error", error=safe_error(exc))
+            finally:
+                await asyncio.to_thread(episodes_path.unlink, missing_ok=True)
+        else:
+            await aset_source_status("imdb_episodes", state="disabled")
 
         # 4. IMDb akas (localized titles)
-        _set_source_status("imdb_akas", state="updating")
+        await aset_source_status("imdb_akas", state="updating")
         akas_path = tmp_dir / "title.akas.tsv.gz"
         try:
             await _download_to_file(client, IMDB_AKAS_URL, akas_path)
             a_count = await asyncio.to_thread(import_imdb_akas_file, akas_path)
-            _set_source_status(
+            await aset_source_status(
                 "imdb_akas",
                 state="idle",
                 file_date=datetime.now(timezone.utc).date().isoformat(),
@@ -569,10 +669,10 @@ async def run_full_meta_sync() -> dict[str, Any]:
             )
             logger.info("Meta sync imdb_akas: imported %d rows", a_count)
         except Exception as exc:
-            logger.warning("Meta sync imdb_akas failed: %s", exc)
-            _set_source_status("imdb_akas", state="error", error=str(exc))
+            logger.warning("Meta sync imdb_akas failed: %s", safe_error(exc))
+            await aset_source_status("imdb_akas", state="error", error=safe_error(exc))
         finally:
-            akas_path.unlink(missing_ok=True)
+            await asyncio.to_thread(akas_path.unlink, missing_ok=True)
 
         # 5. TMDb movie & TV exports
         await _sync_tmdb_export(
@@ -582,4 +682,4 @@ async def run_full_meta_sync() -> dict[str, Any]:
             client, tmp_dir=tmp_dir, source_key="tmdb_tv", prefix="tv_series_ids", media_type="show",
         )
 
-    return {"status": "ok", "sources": get_all_source_statuses()}
+    return {"status": "ok", "sources": await asyncio.to_thread(get_all_source_statuses)}

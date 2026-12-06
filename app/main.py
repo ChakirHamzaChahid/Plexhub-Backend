@@ -442,8 +442,12 @@ async def lifespan(app: FastAPI):
                     from app.db.database import async_session_factory
                     from app.services import meta_sync_service, meta_v2_v3_sync_service
 
-                    await meta_sync_service.run_full_meta_sync()
-                    await meta_v2_v3_sync_service.sync_tmdb_library_details(async_session_factory)
+                    async def _job():
+                        await meta_sync_service.run_full_meta_sync()
+                        await meta_v2_v3_sync_service.sync_tmdb_library_details(async_session_factory)
+
+                    # Single-run guard shared with POST /api/meta/sync.
+                    await meta_sync_service.run_exclusive(_job, name="meta_local_sync")
 
                 scheduler.add_job(
                     track_job("meta_local_sync")(_scheduled_meta_sync),
@@ -458,9 +462,11 @@ async def lifespan(app: FastAPI):
             if settings.META_LOCAL_ENABLED and settings.META_ANIME_SYNC_INTERVAL_HOURS > 0:
 
                 async def _scheduled_anime_sync():
-                    from app.services import meta_v2_v3_sync_service
+                    from app.services import meta_sync_service, meta_v2_v3_sync_service
 
-                    await meta_v2_v3_sync_service.sync_anime_offline()
+                    await meta_sync_service.run_exclusive(
+                        meta_v2_v3_sync_service.sync_anime_offline, name="meta_anime_sync",
+                    )
 
                 scheduler.add_job(
                     track_job("meta_anime_sync")(_scheduled_anime_sync),
@@ -475,9 +481,11 @@ async def lifespan(app: FastAPI):
             if settings.META_LOCAL_ENABLED and settings.META_TVMAZE_SYNC_INTERVAL_HOURS > 0:
 
                 async def _scheduled_tvmaze_sync():
-                    from app.services import meta_v2_v3_sync_service
+                    from app.services import meta_sync_service, meta_v2_v3_sync_service
 
-                    await meta_v2_v3_sync_service.sync_tvmaze_index()
+                    await meta_sync_service.run_exclusive(
+                        meta_v2_v3_sync_service.sync_tvmaze_index, name="meta_tvmaze_sync",
+                    )
 
                 scheduler.add_job(
                     track_job("meta_tvmaze_sync")(_scheduled_tvmaze_sync),

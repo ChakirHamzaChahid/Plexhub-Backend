@@ -212,7 +212,7 @@ def _lookup_anime_row(
 
 
 def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    conn = open_meta_connection()
+    conn = open_meta_connection(readonly=True)
     try:
         out: list[dict[str, Any]] = []
         for idx, item in enumerate(items):
@@ -462,7 +462,7 @@ def _get_series_episodes_sync(imdb_id: str) -> list[dict[str, Any]]:
     norm = _norm_imdb_id(imdb_id)
     if not norm:
         return []
-    conn = open_meta_connection()
+    conn = open_meta_connection(readonly=True)
     try:
         rows = conn.execute(
             """

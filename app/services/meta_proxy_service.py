@@ -7,15 +7,16 @@ logged or returned in error messages.
 from __future__ import annotations
 
 import asyncio
-from datetime import datetime, timezone
 import json
 import logging
+import re
 from typing import Any, Optional
 
 import httpx
 
 from app.config import settings
-from app.services.meta_local_db import ensure_schema, normalize_meta_title, open_meta_connection
+from app.services.meta_local_db import normalize_meta_title, open_meta_connection
+from app.services.omdb_service import omdb_service
 from app.utils.time import now_ms
 
 logger = logging.getLogger("plexhub.meta_proxy")
@@ -28,10 +29,13 @@ _OMDB_TTL_MS = 30 * 86_400_000
 _TVDB_TTL_MS = 14 * 86_400_000
 _FANART_TTL_MS = 14 * 86_400_000
 
+# Strict formats, enforced BEFORE any cache key, outbound call or URL building.
+IMDB_ID_RE = re.compile(r"^tt\d{5,10}$")
+# Fanart.tv accepts a TMDb/TVDB numeric id or an IMDb id (movies).
+FANART_ID_RE = re.compile(r"^(?:\d{1,10}|tt\d{5,10})$")
+
 _tvdb_token: Optional[str] = None
 _tvdb_token_exp_ms: int = 0
-_omdb_day: str = ""
-_omdb_count: int = 0
 
 
 class MetaProxyError(Exception):
@@ -43,8 +47,9 @@ class MetaProxyError(Exception):
 
 def _cache_get(provider: str, cache_key: str) -> Optional[dict[str, Any]]:
     now = now_ms()
-    conn = open_meta_connection()
+    conn = None
     try:
+        conn = open_meta_connection(readonly=True)
         row = conn.execute(
             "SELECT payload_json, expires_at FROM meta_provider_cache "
             "WHERE provider = ? AND cache_key = ?",
@@ -56,14 +61,14 @@ def _cache_get(provider: str, cache_key: str) -> Optional[dict[str, Any]]:
     except Exception:
         return None
     finally:
-        conn.close()
+        if conn is not None:
+            conn.close()
 
 
 def _cache_put(provider: str, cache_key: str, payload: dict[str, Any], ttl_ms: int) -> None:
     now = now_ms()
-    conn = open_meta_connection()
+    conn = open_meta_connection()  # write path: schema ensured here
     try:
-        ensure_schema(conn)
         conn.execute(
             "INSERT OR REPLACE INTO meta_provider_cache "
             "(provider, cache_key, payload_json, fetched_at, expires_at) "
@@ -76,14 +81,12 @@ def _cache_put(provider: str, cache_key: str, payload: dict[str, Any], ttl_ms: i
 
 
 def _check_omdb_quota() -> None:
-    global _omdb_day, _omdb_count
-    today = datetime.now(timezone.utc).date().isoformat()
-    if _omdb_day != today:
-        _omdb_day = today
-        _omdb_count = 0
-    if settings.OMDB_DAILY_LIMIT > 0 and _omdb_count >= settings.OMDB_DAILY_LIMIT:
+    """Draw from the SHARED OMDb budget (`omdb_service.real_request_count` vs
+    `OMDB_DAILY_LIMIT`, the same counter the enrichment workers use) instead
+    of a private counter, then charge this call against it."""
+    if omdb_service.budget_exhausted():
         raise MetaProxyError(429, "Quota quotidien OMDb atteint")
-    _omdb_count += 1
+    omdb_service.record_external_request()
 
 
 async def proxy_omdb(
@@ -93,7 +96,10 @@ async def proxy_omdb(
     year: Optional[int] = None,
 ) -> dict[str, Any]:
     if imdb_id:
-        cache_key = f"imdb:{imdb_id.strip().lower()}"
+        imdb_id = imdb_id.strip().lower()
+        if not IMDB_ID_RE.fullmatch(imdb_id):
+            raise MetaProxyError(422, "imdbId invalide (attendu tt + 5 à 10 chiffres)")
+        cache_key = f"imdb:{imdb_id}"
     elif title:
         cache_key = f"title:{normalize_meta_title(title)}:{year or ''}"
     else:
@@ -109,7 +115,7 @@ async def proxy_omdb(
     _check_omdb_quota()
     params: dict[str, Any] = {"apikey": settings.OMDB_API_KEY}
     if imdb_id:
-        params["i"] = imdb_id.strip()
+        params["i"] = imdb_id
     else:
         params["t"] = title.strip()
         if year is not None:
@@ -193,9 +199,9 @@ async def proxy_tvdb(*, media_type: str, tvdb_id: int) -> dict[str, Any]:
 async def proxy_fanart(*, media_type: str, media_id: str) -> dict[str, Any]:
     if media_type not in ("movie", "show"):
         raise MetaProxyError(400, "media_type doit être movie ou show")
-    clean_id = media_id.strip()
-    if not clean_id:
-        raise MetaProxyError(400, "media_id requis")
+    clean_id = media_id.strip().lower()
+    if not FANART_ID_RE.fullmatch(clean_id):
+        raise MetaProxyError(422, "media_id invalide (id numérique ou tt + chiffres)")
     cache_key = f"{media_type}:{clean_id}"
 
     cached = await asyncio.to_thread(_cache_get, "fanart", cache_key)

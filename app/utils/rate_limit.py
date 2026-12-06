@@ -280,6 +280,12 @@ scrape_gateway_rate_limiter = SlidingWindowLimiter()
 metadata_rate_limiter = SlidingWindowLimiter()
 metadata_write_rate_limiter = SlidingWindowLimiter()
 
+# Local meta API `/api/meta/*`: per-API-KEY limit keyed by `Principal.key_id`
+# ("master" for the master secret), NEVER by IP. Consumed by
+# app/api/meta.py::enforce_meta_rate_limit (window 60 s,
+# `META_RATE_LIMIT_PER_MINUTE`, `<= 0` disables it).
+meta_rate_limiter = SlidingWindowLimiter()
+
 # Lot 4 (CR-S07, CR-S10): per-IP limiters for tv-auth endpoints and Basic Auth failures.
 tv_auth_approve_limiter = SlidingWindowLimiter()
 tv_auth_status_limiter = SlidingWindowLimiter()

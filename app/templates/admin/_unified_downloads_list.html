@@ -27,6 +27,9 @@
           {% if 'plex' in item.origins %}
           <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-orange-100 text-orange-700">Plex</span>
           {% endif %}
+          {% if 'jellyfin' in item.origins %}
+          <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-purple-100 text-purple-700">Jellyfin</span>
+          {% endif %}
           {% if 'xtream' in item.origins %}
           <span class="text-[10px] uppercase tracking-wide px-1.5 py-0.5 rounded bg-sky-100 text-sky-700">Xtream</span>
           {% endif %}
@@ -42,6 +45,17 @@
                hx-swap="innerHTML"
                class="text-xs text-slate-500">
             <span class="text-slate-400">Chargement des sources Plex…</span>
+          </div>
+        </div>
+        {% endif %}
+        {% if 'jellyfin' in item.origins %}
+        <div class="border-l-2 border-purple-300 pl-2">
+          <div class="text-[11px] font-semibold uppercase text-purple-700 mb-1">Jellyfin</div>
+          <div hx-get="/admin/jellyfin-downloads/{{ item.type }}/{{ item.unification_id }}/versions"
+               hx-trigger="toggle once from:closest details"
+               hx-swap="innerHTML"
+               class="text-xs text-slate-500">
+            <span class="text-slate-400">Chargement des sources Jellyfin…</span>
           </div>
         </div>
         {% endif %}

@@ -67,6 +67,7 @@ async def run_migrations(engine: AsyncEngine) -> None:
     await _migration_032_media_scrape_fields(engine)
     await _migration_033_media_fts5(engine)
     await _migration_034_retention_indexes(engine)
+    await _migration_035_create_jellyfin_tables(engine)
 
     logger.info("All migrations completed successfully")
 
@@ -1720,3 +1721,96 @@ async def _migration_034_retention_indexes(engine: AsyncEngine) -> None:
         await conn.execute(
             text("CREATE INDEX IF NOT EXISTS ix_metadata_edits_at_ms ON metadata_edits (at_ms)")
         )
+
+
+async def _migration_035_create_jellyfin_tables(engine: AsyncEngine) -> None:
+    """Create Jellyfin download-source tables: jellyfin_server, jellyfin_media_item, jellyfin_sync_status."""
+    logger.info("Migration 035: Creating jellyfin_server/jellyfin_media_item/jellyfin_sync_status tables")
+
+    async with engine.begin() as conn:
+        try:
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS jellyfin_server (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    base_url TEXT NOT NULL,
+                    username TEXT NOT NULL,
+                    password TEXT,
+                    access_token TEXT,
+                    user_id TEXT,
+                    is_reachable INTEGER NOT NULL DEFAULT 0,
+                    from_env INTEGER NOT NULL DEFAULT 0,
+                    last_synced_at BIGINT,
+                    last_sync_error TEXT,
+                    created_at BIGINT NOT NULL,
+                    updated_at BIGINT NOT NULL
+                )
+            """))
+
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS jellyfin_media_item (
+                    server_id TEXT NOT NULL,
+                    rating_key TEXT NOT NULL,
+                    jellyfin_item_id TEXT,
+                    type TEXT NOT NULL,
+                    title TEXT NOT NULL,
+                    year INTEGER,
+                    parent_rating_key TEXT,
+                    grandparent_rating_key TEXT,
+                    series_title TEXT,
+                    parent_index INTEGER,
+                    "index" INTEGER,
+                    imdb_id TEXT,
+                    tmdb_id TEXT,
+                    tvdb_id TEXT,
+                    unification_id TEXT,
+                    genres TEXT,
+                    added_at BIGINT,
+                    height INTEGER,
+                    width INTEGER,
+                    video_codec TEXT,
+                    audio_codec TEXT,
+                    container TEXT,
+                    bitrate INTEGER,
+                    media_source_id TEXT,
+                    source_name TEXT,
+                    audio_langs TEXT,
+                    sub_langs TEXT,
+                    part_size BIGINT,
+                    duration_ms BIGINT,
+                    synced_at BIGINT NOT NULL,
+                    PRIMARY KEY (server_id, rating_key)
+                )
+            """))
+
+            for idx_sql in [
+                "CREATE INDEX IF NOT EXISTS ix_jellyfin_item_type_unif ON jellyfin_media_item(type, unification_id)",
+                "CREATE INDEX IF NOT EXISTS ix_jellyfin_item_show ON jellyfin_media_item(server_id, grandparent_rating_key)",
+                "CREATE INDEX IF NOT EXISTS ix_jellyfin_item_type_added ON jellyfin_media_item(type, added_at)",
+                "CREATE INDEX IF NOT EXISTS ix_jellyfin_item_type_title ON jellyfin_media_item(type, title)",
+            ]:
+                await conn.execute(text(idx_sql))
+
+            await conn.execute(text("""
+                CREATE TABLE IF NOT EXISTS jellyfin_sync_status (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    state TEXT NOT NULL DEFAULT 'idle',
+                    started_at BIGINT,
+                    finished_at BIGINT,
+                    error TEXT
+                )
+            """))
+
+            logger.info("Migration 035: jellyfin_server/jellyfin_media_item/jellyfin_sync_status tables created")
+        except Exception as e:
+            logger.warning("Migration 035: tables may already exist: %s", e)
+
+        # Additive columns for stream language/source metadata on existing DBs
+        for col_name in ("source_name", "audio_langs", "sub_langs"):
+            if not await _column_exists(conn, "jellyfin_media_item", col_name):
+                try:
+                    await conn.execute(
+                        text(f"ALTER TABLE jellyfin_media_item ADD COLUMN {col_name} TEXT")
+                    )
+                except Exception as e:
+                    logger.warning("Migration 035: add column %s skipped: %s", col_name, e)

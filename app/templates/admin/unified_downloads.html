@@ -1,28 +1,48 @@
 {% extends "admin/base.html" %}
-{% block title %}Téléchargements (Plex + Xtream) — PlexHub Admin{% endblock %}
+{% block title %}Téléchargements (Plex + Jellyfin + Xtream) — PlexHub Admin{% endblock %}
 
 {% block content %}
 {% with active_tab='unified' %}{% include "admin/_downloads_subtabs.html" %}{% endwith %}
 <section class="mb-4 flex flex-wrap items-start justify-between gap-3">
   <div>
-    <h2 class="text-xl font-semibold mb-1">Téléchargements — Plex &amp; Xtream</h2>
+    <h2 class="text-xl font-semibold mb-1">Téléchargements — Plex, Jellyfin &amp; Xtream</h2>
     <p class="text-sm text-slate-500">
-      Écran unifié : films et séries des deux sources (Plex partagés + comptes Xtream), dédupliqués
-      par identité (un titre présent des deux côtés n'apparaît qu'une fois).
+      Écran unifié : films et séries des trois sources (Plex partagés + serveurs Jellyfin + comptes Xtream),
+      dédupliqués par identité (un titre présent sur plusieurs sources n'apparaît qu'une fois).
     </p>
   </div>
-  {% if plex_enabled %}
-  <div class="flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded px-3 py-2 shadow-sm">
-    <form hx-post="/admin/plex-downloads/sync" hx-target="#plex-sync-status" hx-swap="outerHTML" class="inline">
-      <button type="submit"
-              class="px-3 py-1 text-xs font-medium rounded bg-slate-900 text-slate-100 hover:bg-slate-700">
-        Synchroniser Plex
-      </button>
-    </form>
-    {% include "admin/_plex_sync_status.html" %}
+  <div class="flex flex-wrap items-center gap-2">
+    {% if plex_enabled %}
+    <div class="flex flex-wrap items-center gap-2 bg-white border border-slate-200 rounded px-3 py-2 shadow-sm">
+      <form hx-post="/admin/plex-downloads/sync" hx-target="#plex-sync-status" hx-swap="outerHTML" class="inline">
+        <button type="submit"
+                class="px-3 py-1 text-xs font-medium rounded bg-slate-900 text-slate-100 hover:bg-slate-700">
+          Synchroniser Plex
+        </button>
+      </form>
+      {% include "admin/_plex_sync_status.html" %}
+    </div>
+    {% endif %}
+    <div class="flex flex-wrap items-center gap-2 bg-white border border-purple-200 rounded px-3 py-2 shadow-sm">
+      <form hx-post="/admin/jellyfin-downloads/sync" hx-target="#jellyfin-sync-status" hx-swap="outerHTML" class="inline">
+        <button type="submit"
+                class="px-3 py-1 text-xs font-medium rounded bg-purple-700 text-white hover:bg-purple-600">
+          Synchroniser Jellyfin
+        </button>
+      </form>
+      {% include "admin/_jellyfin_sync_status.html" %}
+    </div>
   </div>
-  {% endif %}
 </section>
+
+<details class="mb-4">
+  <summary class="cursor-pointer inline-flex items-center gap-2 px-3 py-1.5 text-xs font-medium rounded bg-white border border-purple-200 text-purple-800 hover:bg-purple-50 shadow-sm select-none">
+    <span>⚙ Serveurs Jellyfin ({{ jellyfin_servers|length }})</span>
+  </summary>
+  <div class="mt-2">
+    {% include "admin/_jellyfin_servers_panel.html" %}
+  </div>
+</details>
 
 <form id="udl-filters"
       class="flex flex-wrap items-end gap-3 bg-white p-3 rounded shadow-sm border border-slate-200 mb-4"
@@ -67,10 +87,22 @@
   <div class="flex flex-col">
     <label class="text-xs text-slate-500" for="udl-plex-server">Serveur Plex</label>
     <select id="udl-plex-server" name="plex_server_id" class="border border-slate-300 rounded px-2 py-1 text-sm">
-      <option value="">Tous (Plex + Xtream)</option>
+      <option value="">Tous (Plex + Jellyfin + Xtream)</option>
       {% for srv in plex_servers %}
       <option value="{{ srv.server_id }}" {% if plex_server_id == srv.server_id %}selected{% endif %}>
         {{ srv.name }}{% if srv.owner_title %} ({{ srv.owner_title }}){% endif %}
+      </option>
+      {% endfor %}
+    </select>
+  </div>
+
+  <div class="flex flex-col">
+    <label class="text-xs text-slate-500" for="udl-jellyfin-server">Serveur Jellyfin</label>
+    <select id="udl-jellyfin-server" name="jellyfin_server_id" class="border border-slate-300 rounded px-2 py-1 text-sm">
+      <option value="">Tous</option>
+      {% for srv in jellyfin_servers %}
+      <option value="{{ srv.server_id }}" {% if jellyfin_server_id == srv.server_id %}selected{% endif %}>
+        {{ srv.name }}
       </option>
       {% endfor %}
     </select>

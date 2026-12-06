@@ -1,0 +1,149 @@
+<div class="text-xs">
+  <div class="mb-3 text-slate-600 font-medium">
+    {{ title }}{% if year %} ({{ year }}){% endif %}
+  </div>
+
+  {% if type == 'movie' %}
+    {% if sources %}
+    <table class="w-full text-xs">
+      <thead class="text-slate-500 uppercase">
+        <tr>
+          <th class="text-left py-1 pr-2">Serveur</th>
+          <th class="text-left py-1 pr-2">Résolution</th>
+          <th class="text-left py-1 pr-2">Taille</th>
+          <th class="text-left py-1 pr-2">Codec</th>
+          <th class="text-left py-1 pr-2">Audio / ST</th>
+          <th class="text-left py-1 pr-2">Version</th>
+          <th class="py-1"></th>
+        </tr>
+      </thead>
+      <tbody class="divide-y divide-slate-100">
+        {% for source in sources %}
+        <tr>
+          <td class="py-1 pr-2">{{ source.server_name }}</td>
+          <td class="py-1 pr-2">{{ source.resolution or "—" }}</td>
+          <td class="py-1 pr-2">{{ source.size_h }}</td>
+          <td class="py-1 pr-2 text-slate-400">
+            {{ source.video_codec or "—" }}{% if source.container %} / {{ source.container }}{% endif %}
+          </td>
+          <td class="py-1 pr-2 text-slate-600">
+            {% if source.audio_langs %}Audio: {{ source.audio_langs }}{% else %}Audio: —{% endif %}
+            {% if source.sub_langs %} · ST: {{ source.sub_langs }}{% endif %}
+          </td>
+          <td class="py-1 pr-2 text-slate-500 max-w-[180px] truncate" title="{{ source.source_name or '' }}">
+            {{ source.source_name or "—" }}
+          </td>
+          <td class="py-1 text-right">
+            <form hx-post="/admin/jellyfin-downloads" hx-target="#downloads-queue" hx-swap="innerHTML" class="inline">
+              <input type="hidden" name="type" value="{{ type }}">
+              <input type="hidden" name="unification_id" value="{{ unification_id }}">
+              <input type="hidden" name="scope" value="movie">
+              <input type="hidden" name="source" value="{{ source.server_id }}|{{ source.rating_key }}">
+              <button type="submit"
+                      class="px-2 py-1 rounded bg-purple-700 text-white hover:bg-purple-600">
+                Télécharger
+              </button>
+            </form>
+          </td>
+        </tr>
+        {% endfor %}
+      </tbody>
+    </table>
+    {% else %}
+    <p class="text-slate-400 italic">Aucune source disponible.</p>
+    {% endif %}
+
+  {% else %}
+    <div class="mb-4">
+      <h4 class="text-slate-500 uppercase mb-1">Série entière</h4>
+      {% if sources %}
+      <table class="w-full text-xs">
+        <thead class="text-slate-500 uppercase">
+          <tr>
+            <th class="text-left py-1 pr-2">Serveur</th>
+            <th class="py-1"></th>
+          </tr>
+        </thead>
+        <tbody class="divide-y divide-slate-100">
+          {% for source in sources %}
+          <tr>
+            <td class="py-1 pr-2">{{ source.server_name }}</td>
+            <td class="py-1 text-right">
+              <form hx-post="/admin/jellyfin-downloads" hx-target="#downloads-queue" hx-swap="innerHTML" class="inline">
+                <input type="hidden" name="type" value="{{ type }}">
+                <input type="hidden" name="unification_id" value="{{ unification_id }}">
+                <input type="hidden" name="scope" value="series_all">
+                <input type="hidden" name="source" value="{{ source.server_id }}|{{ source.rating_key }}">
+                <button type="submit"
+                        class="px-2 py-1 rounded bg-purple-700 text-white hover:bg-purple-600">
+                  Série complète (toutes saisons)
+                </button>
+              </form>
+            </td>
+          </tr>
+          {% endfor %}
+        </tbody>
+      </table>
+      {% else %}
+      <p class="text-slate-400 italic">Aucune source disponible.</p>
+      {% endif %}
+    </div>
+
+    {% if seasons %}
+    <div class="mb-4">
+      <h4 class="text-slate-500 uppercase mb-1">Par saison</h4>
+      <form hx-post="/admin/jellyfin-downloads" hx-target="#downloads-queue" hx-swap="innerHTML">
+        <input type="hidden" name="type" value="{{ type }}">
+        <input type="hidden" name="unification_id" value="{{ unification_id }}">
+        <input type="hidden" name="scope" value="seasons">
+        <table class="w-full text-xs mb-2">
+          <thead class="text-slate-500 uppercase">
+            <tr>
+              <th class="text-left py-1 pr-2">Saison</th>
+              <th class="text-left py-1 pr-2">Source</th>
+            </tr>
+          </thead>
+          <tbody class="divide-y divide-slate-100">
+            {% for season in seasons %}
+            <tr>
+              <td class="py-1 pr-2">S{{ '%02d'|format(season.season) }}</td>
+              <td class="py-1 pr-2">
+                <select name="season_pick" class="border border-slate-300 rounded px-1 py-0.5 text-xs">
+                  <option value="">— ne pas télécharger</option>
+                  {% for src in season.sources %}
+                  <option value="{{ season.season }}|{{ src.server_id }}|{{ src.show_rating_key }}{% if src.profile_id %}|{{ src.profile_id }}{% endif %}">
+                    {{ src.server_name }} · {{ src.resolution or "—" }}{% if src.audio_langs %} · Audio: {{ src.audio_langs }}{% endif %}{% if src.sub_langs %} · ST: {{ src.sub_langs }}{% endif %} · {{ src.size_h }} ({{ src.episode_count }} ép.)
+                  </option>
+                  {% endfor %}
+                </select>
+              </td>
+            </tr>
+            {% endfor %}
+          </tbody>
+        </table>
+        <button type="submit"
+                class="px-2 py-1 rounded bg-purple-700 text-white hover:bg-purple-600">
+          Télécharger les saisons
+        </button>
+      </form>
+    </div>
+
+    <div>
+      <h4 class="text-slate-500 uppercase mb-1">Par épisode</h4>
+      {% for season in seasons %}
+      <details class="mb-1 border border-slate-100 rounded">
+        <summary class="px-2 py-1 cursor-pointer bg-slate-50 hover:bg-slate-100 font-medium">
+          Saison {{ '%02d'|format(season.season) }}
+        </summary>
+        <div hx-get="/admin/jellyfin-downloads/{{ unification_id }}/episodes?season={{ season.season }}"
+             hx-trigger="toggle once from:closest details"
+             hx-swap="innerHTML"
+             class="p-2 text-xs text-slate-500">
+          <span class="text-slate-400">Chargement des épisodes…</span>
+        </div>
+      </details>
+      {% endfor %}
+    </div>
+    {% endif %}
+  {% endif %}
+</div>

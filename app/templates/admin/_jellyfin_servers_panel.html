@@ -1,0 +1,102 @@
+<div id="jellyfin-servers-panel" class="bg-white border border-slate-200 rounded p-4 shadow-sm mb-4 text-xs">
+  <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+    <div>
+      <h3 class="text-sm font-semibold text-slate-800">Serveurs Jellyfin configurés</h3>
+      <p class="text-slate-500">
+        Ajoute un ou plusieurs serveurs Jellyfin (ou configure <code>JELLYFIN_SERVEUR</code> /
+        <code>JELLYFIN_USER</code> / <code>JELLYFIN_PASSWORD</code> dans <code>.env</code>).
+      </p>
+    </div>
+  </div>
+
+  {% if jf_error %}
+  <div class="mb-3 bg-rose-50 border border-rose-200 text-rose-700 rounded p-2">
+    {{ jf_error }}
+  </div>
+  {% endif %}
+  {% if jf_notice %}
+  <div class="mb-3 bg-emerald-50 border border-emerald-200 text-emerald-700 rounded p-2">
+    {{ jf_notice }}
+  </div>
+  {% endif %}
+
+  {% if jellyfin_servers %}
+  <table class="w-full text-xs mb-4">
+    <thead class="text-slate-500 uppercase border-b border-slate-200">
+      <tr>
+        <th class="text-left py-1.5 pr-2">Nom</th>
+        <th class="text-left py-1.5 pr-2">URL</th>
+        <th class="text-left py-1.5 pr-2">Utilisateur</th>
+        <th class="text-left py-1.5 pr-2">État</th>
+        <th class="py-1.5"></th>
+      </tr>
+    </thead>
+    <tbody class="divide-y divide-slate-100">
+      {% for srv in jellyfin_servers %}
+      <tr>
+        <td class="py-1.5 pr-2 font-medium">
+          {{ srv.name }}
+          {% if srv.from_env %}<span class="ml-1 px-1 py-0.5 rounded bg-slate-100 text-slate-500 text-[10px]">.env</span>{% endif %}
+        </td>
+        <td class="py-1.5 pr-2 text-slate-600">{{ srv.base_url }}</td>
+        <td class="py-1.5 pr-2 text-slate-600">{{ srv.username }}</td>
+        <td class="py-1.5 pr-2">
+          {% if srv.last_sync_error %}
+          <span class="px-1.5 py-0.5 rounded bg-rose-100 text-rose-700" title="{{ srv.last_sync_error }}">erreur</span>
+          {% elif srv.is_reachable %}
+          <span class="px-1.5 py-0.5 rounded bg-emerald-100 text-emerald-700">connecté</span>
+          {% else %}
+          <span class="px-1.5 py-0.5 rounded bg-slate-100 text-slate-600">en attente de synchro</span>
+          {% endif %}
+        </td>
+        <td class="py-1.5 text-right">
+          <form hx-post="/admin/jellyfin-downloads/servers/{{ srv.id }}/delete"
+                hx-target="#jellyfin-servers-panel"
+                hx-swap="outerHTML"
+                hx-confirm="Supprimer ce serveur Jellyfin et son catalogue indexé ?"
+                class="inline">
+            <button type="submit" class="px-2 py-0.5 rounded border border-rose-200 text-rose-600 hover:bg-rose-50">
+              Supprimer
+            </button>
+          </form>
+        </td>
+      </tr>
+      {% endfor %}
+    </tbody>
+  </table>
+  {% else %}
+  <p class="text-slate-400 italic mb-3">Aucun serveur Jellyfin configuré pour le moment.</p>
+  {% endif %}
+
+  <form hx-post="/admin/jellyfin-downloads/servers"
+        hx-target="#jellyfin-servers-panel"
+        hx-swap="outerHTML"
+        class="grid grid-cols-1 md:grid-cols-5 gap-2 items-end pt-3 border-t border-slate-100">
+    <div class="flex flex-col">
+      <label class="text-[11px] text-slate-500 mb-0.5" for="jf-name">Nom (optionnel)</label>
+      <input id="jf-name" name="name" type="text" placeholder="ex. Mon Jellyfin"
+             class="border border-slate-300 rounded px-2 py-1 text-xs">
+    </div>
+    <div class="flex flex-col">
+      <label class="text-[11px] text-slate-500 mb-0.5" for="jf-url">URL serveur *</label>
+      <input id="jf-url" name="base_url" type="url" required placeholder="https://jellyfin.exemple.fr"
+             class="border border-slate-300 rounded px-2 py-1 text-xs">
+    </div>
+    <div class="flex flex-col">
+      <label class="text-[11px] text-slate-500 mb-0.5" for="jf-user">Utilisateur *</label>
+      <input id="jf-user" name="username" type="text" required placeholder="utilisateur"
+             class="border border-slate-300 rounded px-2 py-1 text-xs">
+    </div>
+    <div class="flex flex-col">
+      <label class="text-[11px] text-slate-500 mb-0.5" for="jf-pass">Mot de passe *</label>
+      <input id="jf-pass" name="password" type="password" required placeholder="••••••••"
+             class="border border-slate-300 rounded px-2 py-1 text-xs">
+    </div>
+    <div>
+      <button type="submit"
+              class="w-full px-3 py-1 rounded bg-purple-700 text-white font-medium hover:bg-purple-600">
+        + Ajouter le serveur
+      </button>
+    </div>
+  </form>
+</div>

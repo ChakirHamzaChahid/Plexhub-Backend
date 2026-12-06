@@ -33,7 +33,7 @@ from dataclasses import dataclass
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
-from app.services import plex_catalog_service
+from app.services import jellyfin_catalog_service, plex_catalog_service
 from app.services.aggregation_service import canonical_title_year
 from app.services.media_service import media_service
 from app.utils.time import now_ms
@@ -45,6 +45,7 @@ DEFAULT_MERGE_CAP = settings.UNIFIED_DOWNLOAD_MERGE_CAP or 5000
 
 ORIGIN_XTREAM = "xtream"
 ORIGIN_PLEX = "plex"
+ORIGIN_JELLYFIN = "jellyfin"
 
 
 @dataclass
@@ -100,6 +101,7 @@ async def list_unified(
     search: str | None = None,
     genre: str | None = None,
     plex_server_id: str | None = None,
+    jellyfin_server_id: str | None = None,
     id_filter: str = "all",
     days: int | None = None,
     year: int | None = None,
@@ -112,7 +114,7 @@ async def list_unified(
     ('movie'|'show').
 
     Returns ``(page, total, truncated)`` where ``total`` is the merged group
-    count within the fetched window and ``truncated`` is ``True`` if either
+    count within the fetched window and ``truncated`` is ``True`` if any
     source had more than ``cap`` groups (so the operator knows to narrow the
     search/genre).
     """
@@ -121,6 +123,9 @@ async def list_unified(
     )
     p_items, p_total = await plex_catalog_service.list_unified(
         db, media_type, search, cap, 0, genre=genre, server_id=plex_server_id or None,
+    )
+    j_items, j_total = await jellyfin_catalog_service.list_unified(
+        db, media_type, search, cap, 0, genre=genre, server_id=jellyfin_server_id or None,
     )
 
     merged: dict[str, UnifiedCard] = {}
@@ -152,9 +157,22 @@ async def list_unified(
             added_at=it.added_at,
         )
 
+    for it in j_items:
+        _merge_card(
+            merged,
+            unification_id=it.unification_id,
+            media_type=media_type,
+            title=it.title,
+            year=it.year,
+            origin=ORIGIN_JELLYFIN,
+            source_count=it.source_count,
+            added_at=it.added_at,
+        )
     cards = list(merged.values())
     if plex_server_id:
         cards = [c for c in cards if ORIGIN_PLEX in c.origins]
+    if jellyfin_server_id:
+        cards = [c for c in cards if ORIGIN_JELLYFIN in c.origins]
     if id_filter == "has_id":
         cards = [c for c in cards if c.unification_id.startswith(("imdb://", "tmdb://"))]
     elif id_filter == "imdb":
@@ -180,5 +198,5 @@ async def list_unified(
         cards.sort(key=lambda c: ((c.title or "").casefold(), c.unification_id))
 
     total = len(cards)
-    truncated = x_total > cap or p_total > cap
+    truncated = x_total > cap or p_total > cap or j_total > cap or j_total > cap
     return cards[offset:offset + limit], total, truncated

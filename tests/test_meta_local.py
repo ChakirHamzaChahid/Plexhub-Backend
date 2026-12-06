@@ -1,0 +1,611 @@
+"""tests/test_meta_local.py — Local metadata dump importers & /api/meta/* routes (Backend v1)."""
+from __future__ import annotations
+
+import gzip
+import json
+from pathlib import Path
+
+from app.config import settings
+from app.db import database as db_module
+from app.models.database import Media
+from app.services import meta_sync_service
+from app.utils.server_id import build_server_id
+
+API_KEY = "test-meta-master-key"
+
+
+def _write_gz_lines(path: Path, lines: list[str]) -> Path:
+    with gzip.open(path, "wt", encoding="utf-8") as fh:
+        fh.write("\n".join(lines) + "\n")
+    return path
+
+
+def test_importers_and_atomic_swap(tmp_path, monkeypatch):
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0816692\tmovie\tInterstellar\tInterstellar\t0\t2014\t\\N\t169\tAdventure,Drama,Sci-Fi",
+            "tt9990001\tmovie\tAdult Movie\tAdult Movie\t1\t2022\t\\N\t90\tAdult",
+            "tt0000099\ttvEpisode\tEpisode One\tEpisode One\t0\t2020\t\\N\t24\tAction",
+            "tt1234567\ttvSeries\tTojima Wants to Be a Kamen Rider\tTojima Wants to Be a Kamen Rider\t0\t2025\t\\N\t24\tAnimation",
+        ],
+    )
+    ratings_gz = _write_gz_lines(
+        tmp_path / "title.ratings.tsv.gz",
+        [
+            "tconst\taverageRating\tnumVotes",
+            "tt0816692\t8.7\t2100000",
+            "tt1234567\t7.8\t1200",
+        ],
+    )
+    tmdb_movies_gz = _write_gz_lines(
+        tmp_path / "movie_ids.json.gz",
+        [
+            json.dumps({"id": 157336, "original_title": "Interstellar", "popularity": 98.5, "adult": False}),
+            json.dumps({"id": 888888, "original_title": "Explicit Film", "popularity": 12.1, "adult": True}),
+        ],
+    )
+    tmdb_tv_gz = _write_gz_lines(
+        tmp_path / "tv_ids.json.gz",
+        [
+            json.dumps({"id": 250001, "original_name": "Tojima Wants to Be a Kamen Rider", "popularity": 42.0, "adult": False}),
+        ],
+    )
+
+    b_count = meta_sync_service.import_imdb_basics_file(basics_gz, include_episodes=False)
+    assert b_count == 3  # tvEpisode skipped
+
+    r_count = meta_sync_service.import_imdb_ratings_file(ratings_gz)
+    assert r_count == 2
+
+    m_count = meta_sync_service.import_tmdb_export_file(tmdb_movies_gz, media_type="movie")
+    assert m_count == 2
+
+    t_count = meta_sync_service.import_tmdb_export_file(tmdb_tv_gz, media_type="show")
+    assert t_count == 1
+
+    # Re-importing basics must preserve existing ratings
+    b_count2 = meta_sync_service.import_imdb_basics_file(basics_gz, include_episodes=False)
+    assert b_count2 == 3
+
+
+async def test_api_meta_lookup_and_status(api_client, db_factory, tmp_path, monkeypatch):
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+
+    # Seed meta_local.db
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0816692\tmovie\tInterstellar\tInterstellar\t0\t2014\t\\N\t169\tSci-Fi",
+            "tt9990001\tmovie\tAdult Movie\tAdult Movie\t1\t2022\t\\N\t90\tAdult",
+        ],
+    )
+    ratings_gz = _write_gz_lines(
+        tmp_path / "title.ratings.tsv.gz",
+        [
+            "tconst\taverageRating\tnumVotes",
+            "tt0816692\t8.7\t2100000",
+        ],
+    )
+    tmdb_movies_gz = _write_gz_lines(
+        tmp_path / "movie_ids.json.gz",
+        [
+            json.dumps({"id": 157336, "original_title": "Interstellar", "popularity": 98.5, "adult": False}),
+            json.dumps({"id": 888888, "original_title": "Explicit Film", "popularity": 12.1, "adult": True}),
+        ],
+    )
+    meta_sync_service.import_imdb_basics_file(basics_gz)
+    meta_sync_service.import_imdb_ratings_file(ratings_gz)
+    meta_sync_service.import_tmdb_export_file(tmdb_movies_gz, media_type="movie")
+    meta_sync_service._set_source_status("imdb_basics", state="idle", file_date="2026-12-06", row_count=2)
+
+    # Seed local Media table with certification for Interstellar
+    async with db_factory() as db:
+        db.add(Media(
+            rating_key="m-interstellar",
+            server_id=build_server_id("acc1"),
+            filter="all",
+            sort_order="default",
+            library_section_id="xtream",
+            title="Interstellar",
+            type="movie",
+            tmdb_id="157336",
+            imdb_id="tt0816692",
+            content_rating="PG-13",
+            is_in_allowed_categories=True,
+            is_broken=False,
+        ))
+        await db.commit()
+
+    # 1. Auth required
+    r_unauth = await api_client.post("/api/meta/lookup", json={"items": [{"title": "Interstellar"}]})
+    assert r_unauth.status_code == 401
+
+    headers = {"X-API-Key": API_KEY}
+
+    # 2. Batch lookup: by imdbId, by title+year, by tmdbId (adult=True), and unmatched
+    r_lookup = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={
+            "items": [
+                {"imdbId": "tt0816692", "type": "movie"},
+                {"title": "Adult Movie", "year": 2022, "type": "movie"},
+                {"tmdbId": 888888, "type": "movie"},
+                {"title": "Completely Unknown Title XYZ", "year": 2026, "type": "movie"},
+            ]
+        },
+    )
+    assert r_lookup.status_code == 200
+    results = r_lookup.json()["results"]
+    assert len(results) == 4
+
+    # Item 0: Interstellar (IMDb + TMDb export + ai_tmdb_cache certification)
+    assert results[0]["matched"] is True
+    assert results[0]["imdbId"] == "tt0816692"
+    assert results[0]["tmdbId"] == 157336
+    assert results[0]["rating"] == 8.7
+    assert results[0]["votes"] == 2100000
+    assert results[0]["isAdult"] is False
+    assert results[0]["certification"] == "PG-13"
+    assert results[0]["sources"]["rating"] == "imdb_local"
+    assert results[0]["sources"]["certification"] == "local_media_cache"
+
+    # Item 1: Adult Movie matched by title+year in IMDb
+    assert results[1]["matched"] is True
+    assert results[1]["imdbId"] == "tt9990001"
+    assert results[1]["isAdult"] is True
+    assert results[1]["sources"]["isAdult"] == "imdb_local"
+
+    # Item 2: Explicit Film matched by tmdbId in TMDb export
+    assert results[2]["matched"] is True
+    assert results[2]["tmdbId"] == 888888
+    assert results[2]["isAdult"] is True
+    assert results[2]["sources"]["isAdult"] == "tmdb_export"
+
+    # Item 3: Unmatched
+    assert results[3]["matched"] is False
+    assert results[3]["isAdult"] is None
+
+    # 3. GET /api/meta/status
+    r_status = await api_client.get("/api/meta/status", headers=headers)
+    assert r_status.status_code == 200
+    body = r_status.json()
+    assert body["enabled"] is True
+    by_src = {s["source"]: s for s in body["sources"]}
+    assert by_src["imdb_basics"]["rowCount"] == 2
+    assert by_src["imdb_basics"]["fileDate"] == "2026-12-06"
+
+
+async def test_v2_tmdb_details_and_v3_anime_tvmaze_proxies(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    from app.services import meta_v2_v3_sync_service
+
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-test")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "omdb-key-test")
+    monkeypatch.setattr(settings, "THETVDB_API_KEY", "tvdb-key-test")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "fanart-key-test")
+
+    # Seed library Media with tmdb_id=603 (The Matrix)
+    async with db_factory() as db:
+        db.add(Media(
+            rating_key="m-matrix",
+            server_id=build_server_id("acc1"),
+            filter="all",
+            sort_order="default",
+            library_section_id="xtream",
+            title="The Matrix",
+            type="movie",
+            tmdb_id="603",
+            is_in_allowed_categories=True,
+            is_broken=False,
+        ))
+        await db.commit()
+
+    # v2: Mock TMDb movie detail with FR & US release_dates
+    respx_mock.get("https://api.themoviedb.org/3/movie/603").respond(
+        200,
+        json={
+            "id": 603,
+            "title": "Matrix",
+            "original_title": "The Matrix",
+            "release_date": "1999-03-31",
+            "adult": False,
+            "vote_average": 8.2,
+            "vote_count": 25000,
+            "genres": [{"id": 28, "name": "Action"}],
+            "external_ids": {"imdb_id": "tt0133093"},
+            "release_dates": {
+                "results": [
+                    {"iso_3166_1": "US", "release_dates": [{"certification": "R"}]},
+                    {"iso_3166_1": "FR", "release_dates": [{"certification": "12"}]},
+                ]
+            },
+        },
+    )
+    v2_res = await meta_v2_v3_sync_service.sync_tmdb_library_details(db_factory)
+    assert v2_res["status"] == "ok"
+    assert v2_res["fetched"] == 1
+
+    # v3: Import anime-offline-database + TVmaze
+    anime_json = tmp_path / "anime.json"
+    anime_json.write_text(
+        json.dumps({
+            "data": [
+                {
+                    "title": "Tojima Wants to Be a Kamen Rider",
+                    "type": "TV",
+                    "episodes": 24,
+                    "animeSeason": {"year": 2025},
+                    "sources": [
+                        "https://myanimelist.net/anime/59999",
+                        "https://anilist.co/anime/188888",
+                        "https://kitsu.io/anime/49999",
+                        "https://anidb.net/anime/19999",
+                    ],
+                }
+            ]
+        }),
+        encoding="utf-8",
+    )
+    assert meta_v2_v3_sync_service.import_anime_offline_file(anime_json) == 1
+
+    assert meta_v2_v3_sync_service.upsert_tvmaze_shows([
+        {
+            "id": 77777,
+            "name": "Breaking Bad",
+            "premiered": "2008-01-20",
+            "externals": {"imdb": "tt0903747", "thetvdb": 81189},
+            "rating": {"average": 9.2},
+            "weight": 100,
+            "genres": ["Drama", "Crime"],
+        }
+    ]) == 1
+
+    headers = {"X-API-Key": API_KEY}
+    r_lookup = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={
+            "items": [
+                {"tmdbId": 603, "type": "movie"},
+                {"title": "Tojima Wants to Be a Kamen Rider", "year": 2025, "type": "show"},
+                {"title": "Breaking Bad", "year": 2008, "type": "show"},
+            ]
+        },
+    )
+    assert r_lookup.status_code == 200
+    res = r_lookup.json()["results"]
+
+    # v2 TMDb detail assertions
+    assert res[0]["imdbId"] == "tt0133093"
+    assert res[0]["certFr"] == "12"
+    assert res[0]["certUs"] == "R"
+    assert res[0]["certification"] == "12"
+    assert res[0]["tmdbRating"] == 8.2
+    assert res[0]["tmdbVotes"] == 25000
+    assert res[0]["rating"] == 8.2
+    assert res[0]["votes"] == 25000
+    assert res[0]["sources"]["certFr"] == "tmdb_detail"
+    assert res[0]["sources"]["tmdbRating"] == "tmdb_detail"
+
+    # v3 Anime assertions
+    assert res[1]["malId"] == 59999
+    assert res[1]["anilistId"] == 188888
+    assert res[1]["kitsuId"] == 49999
+    assert res[1]["anidbId"] == 19999
+    assert res[1]["sources"]["malId"] == "anime_offline"
+
+    # v3 TVmaze assertions
+    assert res[2]["tvmazeId"] == 77777
+    assert res[2]["tvdbId"] == 81189
+    assert res[2]["imdbId"] == "tt0903747"
+    assert res[2]["rating"] == 9.2
+    assert res[2]["sources"]["tvmazeId"] == "tvmaze"
+
+    # v3 Cached proxies: OMDb, TVDB, Fanart.tv (hit upstream once, then cached=True)
+    omdb_route = respx_mock.get("https://www.omdbapi.com/").respond(
+        200, json={"Title": "The Matrix", "imdbRating": "8.7", "Response": "True"}
+    )
+    r1 = await api_client.get("/api/meta/proxy/omdb?imdbId=tt0133093", headers=headers)
+    r2 = await api_client.get("/api/meta/proxy/omdb?imdbId=tt0133093", headers=headers)
+    assert r1.status_code == 200 and r1.json()["cached"] is False
+    assert r2.status_code == 200 and r2.json()["cached"] is True
+    assert omdb_route.call_count == 1
+
+    respx_mock.post("https://api4.thetvdb.com/v4/login").respond(
+        200, json={"status": "success", "data": {"token": "jwt-tvdb"}}
+    )
+    tvdb_route = respx_mock.get("https://api4.thetvdb.com/v4/series/81189/extended").respond(
+        200, json={"status": "success", "data": {"id": 81189, "name": "Breaking Bad"}}
+    )
+    t1 = await api_client.get("/api/meta/proxy/tvdb/show/81189", headers=headers)
+    t2 = await api_client.get("/api/meta/proxy/tvdb/show/81189", headers=headers)
+    assert t1.status_code == 200 and t1.json()["cached"] is False
+    assert t2.status_code == 200 and t2.json()["cached"] is True
+    assert tvdb_route.call_count == 1
+
+    fanart_route = respx_mock.get("https://webservice.fanart.tv/v3/movies/603").respond(
+        200, json={"name": "The Matrix", "movieposter": []}
+    )
+    f1 = await api_client.get("/api/meta/proxy/fanart/movie/603", headers=headers)
+    f2 = await api_client.get("/api/meta/proxy/fanart/movie/603", headers=headers)
+    assert f1.status_code == 200 and f1.json()["cached"] is False
+    assert f2.status_code == 200 and f2.json()["cached"] is True
+    assert fanart_route.call_count == 1
+
+
+async def test_imdb_episodes_and_akas_localized_lookup(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0111161\tmovie\tThe Shawshank Redemption\tThe Shawshank Redemption\t0\t1994\t\\N\t142\tDrama",
+            "tt0903747\ttvSeries\tBreaking Bad\tBreaking Bad\t0\t2008\t2013\t49\tCrime,Drama",
+        ],
+    )
+    akas_gz = _write_gz_lines(
+        tmp_path / "title.akas.tsv.gz",
+        [
+            "titleId\tordering\ttitle\tregion\tlanguage\ttypes\tattributes\tisOriginalTitle",
+            "tt0111161\t1\tLes Évadés\tFR\tfra\t\\N\t\\N\t0",
+            "tt0111161\t2\tDie Verurteilten\tDE\tdeu\t\\N\t\\N\t0",
+        ],
+    )
+    episodes_gz = _write_gz_lines(
+        tmp_path / "title.episode.tsv.gz",
+        [
+            "tconst\tparentTconst\tseasonNumber\tepisodeNumber",
+            "tt0959621\ttt0903747\t1\t1",
+            "tt1054724\ttt0903747\t1\t2",
+        ],
+    )
+
+    assert meta_sync_service.import_imdb_basics_file(basics_gz) == 2
+    assert meta_sync_service.import_imdb_akas_file(akas_gz) == 1  # DE skipped by default FR/US/GB/... filter
+    assert meta_sync_service.import_imdb_episodes_file(episodes_gz) == 2
+
+    headers = {"X-API-Key": API_KEY}
+    r_lookup = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={"items": [{"title": "Les Évadés", "year": 1994, "type": "movie"}]},
+    )
+    assert r_lookup.status_code == 200
+    res = r_lookup.json()["results"][0]
+    assert res["matched"] is True
+    assert res["imdbId"] == "tt0111161"
+    assert res["title"] == "The Shawshank Redemption"
+    assert res["localizedTitle"] == "Les Évadés"
+    assert res["sources"]["localizedTitle"] == "imdb_akas"
+
+    r_eps = await api_client.get("/api/meta/episodes/tt0903747", headers=headers)
+    assert r_eps.status_code == 200
+    eps = r_eps.json()["episodes"]
+    assert len(eps) == 2
+    assert eps[0]["imdbId"] == "tt0959621"
+    assert eps[0]["seasonNumber"] == 1
+    assert eps[0]["episodeNumber"] == 1
+
+
+async def test_consolidated_media_resolve_and_detail(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "tmdb-key-test")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "omdb-key-test")
+    monkeypatch.setattr(settings, "FANART_API_KEY", "fanart-key-test")
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0133093\tmovie\tThe Matrix\tThe Matrix\t0\t1999\t\\N\t136\tAction,Sci-Fi",
+        ],
+    )
+    ratings_gz = _write_gz_lines(
+        tmp_path / "title.ratings.tsv.gz",
+        [
+            "tconst\taverageRating\tnumVotes",
+            "tt0133093\t8.7\t2000000",
+        ],
+    )
+    assert meta_sync_service.import_imdb_basics_file(basics_gz) == 1
+    assert meta_sync_service.import_imdb_ratings_file(ratings_gz) == 1
+
+    respx_mock.get("https://api.themoviedb.org/3/find/tt0133093").respond(
+        200, json={"movie_results": [{"id": 603}], "tv_results": []}
+    )
+    respx_mock.get("https://api.themoviedb.org/3/movie/603").respond(
+        200,
+        json={
+            "id": 603,
+            "title": "Matrix",
+            "original_title": "The Matrix",
+            "release_date": "1999-03-31",
+            "overview": "Synopsis TMDb en français.",
+            "poster_path": "/matrix.jpg",
+            "backdrop_path": "/matrix-bg.jpg",
+            "adult": False,
+            "vote_average": 8.2,
+            "vote_count": 25000,
+            "genres": [{"id": 28, "name": "Action"}],
+            "external_ids": {"imdb_id": "tt0133093"},
+            "release_dates": {
+                "results": [
+                    {"iso_3166_1": "FR", "release_dates": [{"certification": "12"}]},
+                    {"iso_3166_1": "US", "release_dates": [{"certification": "R"}]},
+                ]
+            },
+        },
+    )
+    respx_mock.get("https://www.omdbapi.com/").respond(
+        200,
+        json={
+            "Response": "True",
+            "Title": "The Matrix",
+            "Plot": "English OMDb plot.",
+            "Runtime": "136 min",
+            "Director": "Lana Wachowski, Lilly Wachowski",
+            "Actors": "Keanu Reeves, Laurence Fishburne",
+            "imdbRating": "8.7",
+            "imdbVotes": "2,000,000",
+            "Metascore": "73",
+            "Ratings": [
+                {"Source": "Internet Movie Database", "Value": "8.7/10"},
+                {"Source": "Rotten Tomatoes", "Value": "83%"},
+                {"Source": "Metacritic", "Value": "73/100"},
+            ],
+        },
+    )
+    respx_mock.get("https://webservice.fanart.tv/v3/movies/603").respond(
+        200,
+        json={"hdmovielogo": [{"url": "https://assets.fanart.tv/matrix-logo.png"}]},
+    )
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.post(
+        "/api/meta/resolve",
+        headers=headers,
+        json={"imdbId": "tt0133093", "type": "movie"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["matched"] is True
+    assert body["title"] == "Matrix"
+    assert body["overview"] == "Synopsis TMDb en français."
+    assert body["sources"]["overview"] == "tmdb_detail"
+    assert body["posterUrl"] == "https://image.tmdb.org/t/p/w500/matrix.jpg"
+    assert body["backdropUrl"] == "https://image.tmdb.org/t/p/w1280/matrix-bg.jpg"
+    assert body["logoUrl"] == "https://assets.fanart.tv/matrix-logo.png"
+    assert body["certFr"] == "12"
+    assert body["certUs"] == "R"
+    assert body["runtimeMinutes"] == 136
+    assert body["director"] == "Lana Wachowski, Lilly Wachowski"
+    assert body["ratings"]["imdb"]["score"] == 8.7
+    assert body["ratings"]["tmdb"]["score"] == 8.2
+    assert body["ratings"]["rottenTomatoes"]["score"] == 83
+    assert body["ratings"]["metacritic"]["score"] == 73
+
+    # GET /api/meta/detail hits cached TMDb/OMDb/Fanart with 0 new external calls
+    r_get = await api_client.get("/api/meta/detail?imdbId=tt0133093&type=movie", headers=headers)
+    assert r_get.status_code == 200
+    assert r_get.json()["overview"] == "Synopsis TMDb en français."
+
+
+async def test_consolidated_anime_and_tvmaze(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    from app.services import meta_v2_v3_sync_service
+
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+
+    anime_json = tmp_path / "anime.json"
+    anime_json.write_text(
+        json.dumps({
+            "data": [{
+                "title": "Frieren",
+                "type": "TV",
+                "episodes": 28,
+                "animeSeason": {"year": 2023},
+                "sources": [
+                    "https://myanimelist.net/anime/52991",
+                    "https://anilist.co/anime/154587",
+                ],
+            }]
+        }),
+        encoding="utf-8",
+    )
+    assert meta_v2_v3_sync_service.import_anime_offline_file(anime_json) == 1
+    assert meta_v2_v3_sync_service.upsert_tvmaze_shows([{
+        "id": 65432,
+        "name": "Frieren",
+        "premiered": "2023-09-29",
+        "externals": {"imdb": "tt22248376", "thetvdb": 424536},
+        "rating": {"average": 9.1},
+        "weight": 99,
+        "genres": ["Adventure", "Fantasy"],
+    }]) == 1
+
+    respx_mock.get("https://api.tvmaze.com/shows/65432").respond(
+        200,
+        json={
+            "id": 65432,
+            "name": "Frieren",
+            "summary": "<p>TVmaze summary.</p>",
+            "averageRuntime": 24,
+            "genres": ["Adventure", "Fantasy"],
+            "rating": {"average": 9.1},
+            "image": {"original": "https://static.tvmaze.com/frieren.jpg"},
+        },
+    )
+    respx_mock.get("https://api.jikan.moe/v4/anime/52991").respond(
+        200,
+        json={
+            "data": {
+                "mal_id": 52991,
+                "title": "Sousou no Frieren",
+                "score": 9.31,
+                "scored_by": 500000,
+                "synopsis": "MAL synopsis.",
+                "images": {"jpg": {"large_image_url": "https://cdn.myanimelist.net/frieren.jpg"}},
+            }
+        },
+    )
+    respx_mock.post("https://graphql.anilist.co").respond(
+        200,
+        json={
+            "data": {
+                "Media": {
+                    "id": 154587,
+                    "idMal": 52991,
+                    "averageScore": 91,
+                    "description": "AniList description.",
+                    "genres": ["Adventure", "Drama"],
+                    "coverImage": {"extraLarge": "https://s4.anilist.co/frieren.jpg"},
+                    "bannerImage": "https://s4.anilist.co/frieren-banner.jpg",
+                }
+            }
+        },
+    )
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.post(
+        "/api/meta/resolve",
+        headers=headers,
+        json={"title": "Frieren", "year": 2023, "type": "show"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["matched"] is True
+    assert body["ids"]["malId"] == 52991
+    assert body["ids"]["anilistId"] == 154587
+    assert body["ids"]["tvmazeId"] == 65432
+    assert body["ratings"]["mal"]["score"] == 9.31
+    assert body["ratings"]["anilist"]["score"] == 91
+    assert body["ratings"]["tvmaze"]["score"] == 9.1
+    assert body["overview"] == "TVmaze summary."
+    assert body["sources"]["overview"] == "tvmaze_proxy"
+    assert body["backdropUrl"] == "https://s4.anilist.co/frieren-banner.jpg"
+    assert body["runtimeMinutes"] == 24

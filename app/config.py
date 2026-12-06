@@ -351,6 +351,36 @@ class Settings:
     # only for typing/defaults — the real value is always set in __init__.
     PLEX_CLIENT_IDENTIFIER: str = ""
 
+    # --- Serveurs Jellyfin (source de téléchargement unifiée) ----------------
+    # Serveur Jellyfin par défaut auto-seedé au démarrage. Les identifiants sont
+    # chiffrés en base (EncryptedString) et ne sont jamais loggés ni exposés.
+    # Supporte JELLYFIN_SERVEUR (principal) et JELLYFIN_SERVER (alias).
+    JELLYFIN_SERVEUR: str = (os.getenv("JELLYFIN_SERVEUR") or os.getenv("JELLYFIN_SERVER", "")).strip()
+    JELLYFIN_USER: str = os.getenv("JELLYFIN_USER", "").strip()
+    JELLYFIN_PASSWORD: str = os.getenv("JELLYFIN_PASSWORD", "")
+    JELLYFIN_PROBE_TIMEOUT: int = _safe_int("JELLYFIN_PROBE_TIMEOUT", 10)
+    JELLYFIN_SYNC_INTERVAL_HOURS: int = _safe_int("JELLYFIN_SYNC_INTERVAL_HOURS", 0)
+
+    # --- Base locale de métadonnées (/api/meta/lookup, /api/meta/status) ----
+    META_LOCAL_ENABLED: bool = (
+        os.getenv("META_LOCAL_ENABLED", "true").strip().lower() in ("1", "true", "yes", "on")
+    )
+    META_LOCAL_SYNC_INTERVAL_HOURS: int = _safe_int("META_LOCAL_SYNC_INTERVAL_HOURS", 24)
+    META_IMDB_INCLUDE_EPISODES: bool = (
+        os.getenv("META_IMDB_INCLUDE_EPISODES", "false").strip().lower() in ("1", "true", "yes", "on")
+    )
+    META_IMDB_AKAS_REGIONS: str = os.getenv("META_IMDB_AKAS_REGIONS", "FR,US,GB,CA,BE,CH,JP").strip()
+    # Backend v2 (TMDb library details & FR/US certifications)
+    META_TMDB_DETAIL_BATCH_SIZE: int = _safe_int("META_TMDB_DETAIL_BATCH_SIZE", 200)
+    META_TMDB_DETAIL_TTL_DAYS: int = _safe_int("META_TMDB_DETAIL_TTL_DAYS", 30)
+    # Backend v3 (Anime offline DB, TVmaze full index, TVDB/OMDb/Fanart cached proxies)
+    META_ANIME_SYNC_INTERVAL_HOURS: int = _safe_int("META_ANIME_SYNC_INTERVAL_HOURS", 168)
+    META_TVMAZE_SYNC_INTERVAL_HOURS: int = _safe_int("META_TVMAZE_SYNC_INTERVAL_HOURS", 168)
+    META_TVMAZE_MAX_PAGES: int = _safe_int("META_TVMAZE_MAX_PAGES", 500)
+    THETVDB_API_KEY: str = os.getenv("THETVDB_API_KEY", "").strip()
+    THETVDB_PIN: str = os.getenv("THETVDB_PIN", "").strip()
+    FANART_API_KEY: str = os.getenv("FANART_API_KEY", "").strip()
+
     # Trailer resolution (feature "trailers popup Home pour les médias
     # non-Plex", Lot A) — resolves a YouTube trailer key to a cached local
     # mp4 via yt-dlp, served under /api/media/trailer/*. Unlike DOWNLOAD_DIR
@@ -604,6 +634,11 @@ class Settings:
             logger.info("Plex download source: enabled (client_id=%s…)", self.PLEX_CLIENT_IDENTIFIER[:8])
         else:
             logger.info("Plex download source: PLEX_ACCOUNT_TOKEN not set — feature disabled")
+
+        if self.JELLYFIN_SERVEUR and self.JELLYFIN_USER:
+            logger.info("Jellyfin download source: default server configured (%s)", self.JELLYFIN_SERVEUR)
+        else:
+            logger.info("Jellyfin download source: JELLYFIN_SERVEUR not set — DB-managed servers only")
 
         if self.METRICS_PUBLIC:
             logger.warning(

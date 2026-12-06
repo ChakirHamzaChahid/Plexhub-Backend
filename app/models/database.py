@@ -724,6 +724,99 @@ class PlexSyncStatus(Base):
     __table_args__ = (CheckConstraint("id = 1", name="ck_plex_sync_status_singleton"),)
 
 
+class JellyfinServer(Base):
+    """Configured Jellyfin server for unified downloads (env-seeded or admin-added).
+
+    `password` and `access_token` are Fernet-encrypted at rest via
+    `EncryptedString` and NEVER exposed in API responses, HTML, or logs.
+    """
+
+    __tablename__ = "jellyfin_server"
+
+    id = Column(Text, primary_key=True)                    # Jellyfin ServerId (or deterministic/uuid id)
+    name = Column(Text, nullable=False)                    # Friendly server name
+    base_url = Column(Text, nullable=False)                # Base URL without trailing slash
+    username = Column(Text, nullable=False)                # Login username
+    password = Column(EncryptedString())                   # Encrypted at rest, NEVER exposed
+    access_token = Column(EncryptedString())               # Encrypted at rest, NEVER exposed
+    user_id = Column(Text)                                 # Jellyfin user UUID
+    is_reachable = Column(Boolean, nullable=False, default=False)
+    from_env = Column(Boolean, nullable=False, default=False)
+    last_synced_at = Column(BigInteger)
+    last_sync_error = Column(Text)
+    created_at = Column(BigInteger, nullable=False)
+    updated_at = Column(BigInteger, nullable=False)
+
+
+class JellyfinMediaItem(Base):
+    """Lightweight mirror of Jellyfin items for unified downloads.
+
+    Isolated from `media` and `plex_media_item`. Primary key `(server_id, rating_key)`
+    where `server_id` is `"jellyfin_<id>"` and `rating_key` is Jellyfin's item `Id`.
+    """
+
+    __tablename__ = "jellyfin_media_item"
+
+    server_id = Column(Text, primary_key=True)
+    rating_key = Column(Text, primary_key=True)
+    jellyfin_item_id = Column(Text)                        # Raw Jellyfin Item Id (shared across MediaSources of same item)
+
+    type = Column(Text, nullable=False)                    # 'movie' | 'show' | 'episode'
+    title = Column(Text, nullable=False)
+    year = Column(Integer)
+
+    parent_rating_key = Column(Text)                       # episode -> SeasonId
+    grandparent_rating_key = Column(Text)                  # episode -> SeriesId
+    series_title = Column(Text)                            # episode -> SeriesName (for NFO)
+    parent_index = Column(Integer)                         # season number
+    index = Column("index", Integer)                       # episode number
+
+    imdb_id = Column(Text)
+    tmdb_id = Column(Text)
+    tvdb_id = Column(Text)
+    unification_id = Column(Text)
+
+    genres = Column(Text)
+    added_at = Column(BigInteger)
+
+    height = Column(Integer)
+    width = Column(Integer)
+    video_codec = Column(Text)
+    audio_codec = Column(Text)
+    container = Column(Text)
+    bitrate = Column(Integer)
+
+    media_source_id = Column(Text)
+    source_name = Column(Text)
+    audio_langs = Column(Text)
+    sub_langs = Column(Text)
+    part_size = Column(BigInteger)
+    duration_ms = Column(BigInteger)
+
+    synced_at = Column(BigInteger, nullable=False)
+
+    __table_args__ = (
+        Index("ix_jellyfin_item_type_unif", "type", "unification_id"),
+        Index("ix_jellyfin_item_show", "server_id", "grandparent_rating_key"),
+        Index("ix_jellyfin_item_type_added", "type", "added_at"),
+        Index("ix_jellyfin_item_type_title", "type", "title"),
+    )
+
+
+class JellyfinSyncStatus(Base):
+    """Singleton row (id=1) tracking Jellyfin catalogue sync state."""
+
+    __tablename__ = "jellyfin_sync_status"
+
+    id = Column(Integer, primary_key=True)
+    state = Column(Text, nullable=False, default="idle")
+    started_at = Column(BigInteger)
+    finished_at = Column(BigInteger)
+    error = Column(Text)
+
+    __table_args__ = (CheckConstraint("id = 1", name="ck_jellyfin_sync_status_singleton"),)
+
+
 class ScrapeReview(Base):
     """Manual-scrape "À vérifier" queue (ADR 0005 D8, migration 027).
 

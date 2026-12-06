@@ -2,8 +2,8 @@
 
 Mounted under `/api` with `verify_backend_secret` in `app/main.py` so paired
 PlexHubTV clients can call `POST /api/meta/lookup` and `GET /api/meta/status`
-using their existing `X-API-Key`. `POST /api/meta/sync` additionally requires
-`verify_master_key`.
+using their existing `X-API-Key`. `POST /api/meta/sync` lives on
+`admin_router` (self-prefixed, master key only, no JSON mount guard).
 
 Router-wide, after the mount guard: `require_meta_enabled` (503 fail-closed
 while `META_LOCAL_ENABLED=false`, same convention as DAV) then
@@ -68,6 +68,25 @@ async def enforce_meta_rate_limit(request: Request) -> None:
     try:
         rate_limit.meta_rate_limiter.hit(
             bucket, max_events=limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS,
+        )
+    except rate_limit.RateLimitExceeded as exc:
+        raise HTTPException(
+            status_code=status.HTTP_429_TOO_MANY_REQUESTS,
+            detail="Too many requests for this API key",
+            headers={"Retry-After": str(max(1, math.ceil(exc.retry_after_seconds)))},
+        ) from None
+
+
+async def enforce_meta_admin_rate_limit() -> None:
+    """Rate limit for `admin_router`: `verify_master_key` already proved the
+    caller is the master (no `Principal` is set without the JSON mount guard),
+    so the bucket is always "master"."""
+    limit = settings.META_RATE_LIMIT_PER_MINUTE
+    if limit <= 0:
+        return
+    try:
+        rate_limit.meta_rate_limiter.hit(
+            "master", max_events=limit, window_seconds=RATE_LIMIT_WINDOW_SECONDS,
         )
     except rate_limit.RateLimitExceeded as exc:
         raise HTTPException(
@@ -231,11 +250,21 @@ async def get_imdb_series_episodes(imdb_id: str = Path(..., pattern=IMDB_ID_PATT
     return {"imdbId": imdb_id, "episodes": episodes}
 
 
-@router.post(
-    "/sync",
-    status_code=status.HTTP_202_ACCEPTED,
-    dependencies=[Depends(verify_master_key)],
+# Master-only route on its own self-prefixed router (Pattern C, like
+# `/api/admin/*`): mounted WITHOUT `verify_backend_secret`, so a scoped key
+# gets the uniform 401 "Master key required" instead of the JSON guard's 403.
+admin_router = APIRouter(
+    prefix="/api/meta",
+    tags=["meta"],
+    dependencies=[
+        Depends(verify_master_key),
+        Depends(require_meta_enabled),
+        Depends(enforce_meta_admin_rate_limit),
+    ],
 )
+
+
+@admin_router.post("/sync", status_code=status.HTTP_202_ACCEPTED)
 async def trigger_meta_sync(
     scope: Literal["v1", "tmdb_details", "anime", "tvmaze", "all"] = Query("v1"),
 ):

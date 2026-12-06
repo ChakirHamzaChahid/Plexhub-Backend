@@ -709,6 +709,7 @@ _SELF_OR_ROUTE_GUARDED_ROUTERS = (
     (tv_auth.router, "/api"),
     (ai.router, ""),
     (api_keys.router, ""),
+    (meta.admin_router, ""),
     (downloads.router, ""),
     (plex_downloads.router, ""),
     (enrichment.router, ""),

@@ -758,7 +758,8 @@ async def test_meta_sync_endpoint_requires_master_key(api_client, tmp_path, monk
     from app.api import meta as meta_api
     from app.api.deps import verify_master_key
 
-    route = next(r for r in meta_api.router.routes if r.path.endswith("/sync"))
+    assert not any(r.path.endswith("/sync") for r in meta_api.router.routes)
+    route = next(r for r in meta_api.admin_router.routes if r.path.endswith("/sync"))
     assert any(d.call is verify_master_key for d in route.dependant.dependencies)
     monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
     monkeypatch.setattr(settings, "DATA_DIR", tmp_path)

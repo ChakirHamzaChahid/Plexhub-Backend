@@ -257,13 +257,27 @@ async def proxy_jikan(*, mal_id: int) -> dict[str, Any]:
     if cached is not None:
         return {"cached": True, "provider": "jikan", "data": cached}
 
+    payload = None
+    last_exc: Optional[Exception] = None
     try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            resp = await client.get(f"https://api.jikan.moe/v4/anime/{mal_id}")
-            resp.raise_for_status()
-            payload = resp.json()
+        async with httpx.AsyncClient(timeout=25.0) as client:
+            for attempt in range(2):
+                try:
+                    resp = await client.get(f"https://api.jikan.moe/v4/anime/{mal_id}")
+                    if resp.status_code in (429, 502, 503, 504) and attempt == 0:
+                        await asyncio.sleep(1.5)
+                        continue
+                    resp.raise_for_status()
+                    payload = resp.json()
+                    break
+                except httpx.TimeoutException as exc:
+                    last_exc = exc
+                    if attempt == 0:
+                        await asyncio.sleep(1.0)
+                        continue
+                    raise
     except httpx.HTTPError as exc:
-        raise MetaProxyError(502, f"Jikan HTTP error: {type(exc).__name__}") from None
+        raise MetaProxyError(502, f"Jikan HTTP error: {type(last_exc or exc).__name__}") from None
 
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict):

@@ -205,10 +205,32 @@ def _lookup_anime_row(
         ).fetchone()
         if row is not None:
             return row
-    return conn.execute(
+    row = conn.execute(
         "SELECT * FROM anime_entries WHERE norm_title = ? LIMIT 1",
         (norm_title,),
     ).fetchone()
+    if row is not None:
+        return row
+
+    # Fallback: match against anime_synonyms (English / localized / short titles)
+    try:
+        if year is not None:
+            row = conn.execute(
+                "SELECT a.* FROM anime_synonyms s "
+                "JOIN anime_entries a ON a.id = s.anime_id "
+                "WHERE s.norm_title = ? AND a.year BETWEEN ? AND ? LIMIT 1",
+                (norm_title, year - 1, year + 1),
+            ).fetchone()
+            if row is not None:
+                return row
+        return conn.execute(
+            "SELECT a.* FROM anime_synonyms s "
+            "JOIN anime_entries a ON a.id = s.anime_id "
+            "WHERE s.norm_title = ? LIMIT 1",
+            (norm_title,),
+        ).fetchone()
+    except sqlite3.OperationalError:
+        return None
 
 
 def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -231,9 +253,13 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 media_type=media_type,
             )
 
-            tmdb_norm = norm_title
-            if not tmdb_norm and imdb_row is not None:
-                tmdb_norm = normalize_meta_title(imdb_row["original_title"] or imdb_row["primary_title"])
+            # Prefer IMDb's own original/primary title when searching tmdb_exports
+            # so a query like "Matrix (1999)" doesn't collide with "Matrix (1973)".
+            tmdb_norm = (
+                normalize_meta_title(imdb_row["original_title"] or imdb_row["primary_title"])
+                if imdb_row is not None
+                else norm_title
+            )
 
             tmdb_row = _lookup_tmdb_row(
                 conn,
@@ -241,6 +267,32 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 norm_title=tmdb_norm,
                 media_type=media_type,
             )
+
+            # Check tmdb_details early so a tmdbId-only lookup can also resolve imdb_id
+            # and back-fill IMDb rating/votes/year/localizedTitle!
+            detail_row = _lookup_tmdb_detail_row(
+                conn,
+                tmdb_id=(int(tmdb_row["tmdb_id"]) if tmdb_row is not None else tmdb_id),
+                imdb_id=(imdb_row["tconst"] if imdb_row is not None else imdb_id),
+                media_type=media_type,
+            )
+
+            if imdb_row is None:
+                discovered_imdb = (detail_row["imdb_id"] if detail_row is not None else None)
+                discovered_title = (
+                    normalize_meta_title(detail_row["original_title"] or detail_row["title"])
+                    if detail_row is not None
+                    else (normalize_meta_title(tmdb_row["original_title"]) if tmdb_row is not None else "")
+                )
+                discovered_year = detail_row["release_year"] if detail_row is not None else year
+                if discovered_imdb or discovered_title:
+                    imdb_row = _lookup_imdb_row(
+                        conn,
+                        imdb_id=discovered_imdb,
+                        norm_title=discovered_title,
+                        year=discovered_year,
+                        media_type=media_type,
+                    )
 
             sources: dict[str, str] = {}
             res_imdb: Optional[str] = None
@@ -290,12 +342,13 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     sources["isAdult"] = "tmdb_export"
 
             # Backend v2: TMDb detail (FR/US certifications & cross-IDs)
-            detail_row = _lookup_tmdb_detail_row(
-                conn,
-                tmdb_id=res_tmdb or tmdb_id,
-                imdb_id=res_imdb or imdb_id,
-                media_type=media_type,
-            )
+            if detail_row is None:
+                detail_row = _lookup_tmdb_detail_row(
+                    conn,
+                    tmdb_id=res_tmdb or tmdb_id,
+                    imdb_id=res_imdb or imdb_id,
+                    media_type=media_type,
+                )
             cert_fr: Optional[str] = None
             cert_us: Optional[str] = None
             certification: Optional[str] = None
@@ -369,12 +422,20 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         res_title = tvmaze_row["name"]
                         sources["title"] = "tvmaze"
 
-            # Backend v3: anime-offline-database
+            # Backend v3: anime-offline-database (check user title, then IMDb title)
             anime_row = _lookup_anime_row(
                 conn,
                 norm_title=norm_title or tmdb_norm,
                 year=res_year or year,
             )
+            if anime_row is None and imdb_row is not None:
+                alt_norm = normalize_meta_title(imdb_row["original_title"] or imdb_row["primary_title"])
+                if alt_norm and alt_norm != (norm_title or tmdb_norm):
+                    anime_row = _lookup_anime_row(
+                        conn,
+                        norm_title=alt_norm,
+                        year=res_year or year,
+                    )
             mal_id = anilist_id = kitsu_id = anidb_id = None
             if anime_row is not None:
                 if anime_row["mal_id"] is not None:
@@ -427,14 +488,16 @@ async def batch_lookup(db: AsyncSession, items: list[dict[str, Any]]) -> list[di
 
     results = await asyncio.to_thread(_lookup_batch_sync, items)
 
-    # Best-effort local enrichment from `media` table (no external calls)
+    # Best-effort cross-ID/isAdult enrichment from `media` table (no external calls).
+    # NEVER copy `Media.content_rating` into `certification` — Xtream/legacy rows
+    # often carry unreliable "TP"/"18" values that could unblock adult content for kids.
     tmdb_strs = sorted({str(r["tmdbId"]) for r in results if isinstance(r.get("tmdbId"), int)})
     if tmdb_strs:
         cached_rows = (
             await db.execute(
                 select(Media).where(
                     Media.tmdb_id.in_(tmdb_strs),
-                    Media.content_rating.isnot(None),
+                    Media.imdb_id.isnot(None),
                 )
             )
         ).scalars().all()
@@ -444,9 +507,6 @@ async def batch_lookup(db: AsyncSession, items: list[dict[str, Any]]) -> list[di
             c = by_tid.get(str(tid)) if isinstance(tid, int) else None
             if c is None:
                 continue
-            if c.content_rating:
-                r["certification"] = c.content_rating
-                r["sources"]["certification"] = "local_media_cache"
             if not r.get("imdbId") and c.imdb_id:
                 r["imdbId"] = c.imdb_id
                 r["sources"]["imdbId"] = "local_media_cache"

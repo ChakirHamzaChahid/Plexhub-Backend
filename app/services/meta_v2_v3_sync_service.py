@@ -310,6 +310,8 @@ def import_anime_offline_file(json_path: Path) -> int:
         return 0
 
     rows: list[tuple] = []
+    syn_rows: list[tuple] = []
+    next_id = 1
     for entry in entries:
         if not isinstance(entry, dict):
             continue
@@ -323,6 +325,7 @@ def import_anime_offline_file(json_path: Path) -> int:
         year = season.get("year") if isinstance(season, dict) and isinstance(season.get("year"), int) else None
         mal_id, anilist_id, kitsu_id, anidb_id = _extract_anime_ids(entry.get("sources") or [])
         rows.append((
+            next_id,
             title,
             norm,
             entry.get("type"),
@@ -334,20 +337,34 @@ def import_anime_offline_file(json_path: Path) -> int:
             anidb_id,
             entry.get("picture"),
         ))
+        seen_syns = {norm}
+        for syn in entry.get("synonyms") or []:
+            if isinstance(syn, str):
+                sn = normalize_meta_title(syn)
+                if sn and sn not in seen_syns:
+                    seen_syns.add(sn)
+                    syn_rows.append((sn, next_id))
+        next_id += 1
 
     conn = open_meta_connection()
     try:
         ensure_schema(conn)
+        conn.execute("DELETE FROM anime_synonyms")
         conn.execute("DELETE FROM anime_entries")
         conn.executemany(
             """
             INSERT INTO anime_entries (
-                title, norm_title, anime_type, episodes, year,
+                id, title, norm_title, anime_type, episodes, year,
                 mal_id, anilist_id, kitsu_id, anidb_id, picture
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             rows,
         )
+        if syn_rows:
+            conn.executemany(
+                "INSERT INTO anime_synonyms (norm_title, anime_id) VALUES (?, ?)",
+                syn_rows,
+            )
         conn.commit()
         return len(rows)
     finally:

@@ -173,6 +173,12 @@ def ensure_schema(conn: sqlite3.Connection) -> None:
         CREATE INDEX IF NOT EXISTS ix_anime_mal ON anime_entries (mal_id);
         CREATE INDEX IF NOT EXISTS ix_anime_anilist ON anime_entries (anilist_id);
 
+        CREATE TABLE IF NOT EXISTS anime_synonyms (
+            norm_title TEXT NOT NULL,
+            anime_id INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS ix_anime_syn_norm ON anime_synonyms (norm_title);
+
         -- Backend v3: TVmaze full show index
         CREATE TABLE IF NOT EXISTS tvmaze_shows (
             tvmaze_id INTEGER PRIMARY KEY,

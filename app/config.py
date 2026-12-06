@@ -380,7 +380,7 @@ class Settings:
     )
     META_IMDB_AKAS_REGIONS: str = os.getenv("META_IMDB_AKAS_REGIONS", "FR,US,GB,CA,BE,CH,JP").strip()
     # Backend v2 (TMDb library details & FR/US certifications)
-    META_TMDB_DETAIL_BATCH_SIZE: int = _safe_int("META_TMDB_DETAIL_BATCH_SIZE", 200)
+    META_TMDB_DETAIL_BATCH_SIZE: int = _safe_int("META_TMDB_DETAIL_BATCH_SIZE", 2000)
     META_TMDB_DETAIL_TTL_DAYS: int = _safe_int("META_TMDB_DETAIL_TTL_DAYS", 30)
     # Backend v3 (Anime offline DB, TVmaze full index, TVDB/OMDb/Fanart cached proxies)
     META_ANIME_SYNC_INTERVAL_HOURS: int = _safe_int("META_ANIME_SYNC_INTERVAL_HOURS", 168)

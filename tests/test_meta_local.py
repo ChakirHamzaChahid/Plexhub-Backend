@@ -163,16 +163,15 @@ async def test_api_meta_lookup_and_status(api_client, db_factory, tmp_path, monk
     results = r_lookup.json()["results"]
     assert len(results) == 4
 
-    # Item 0: Interstellar (IMDb + TMDb export + ai_tmdb_cache certification)
+    # Item 0: Interstellar (IMDb + TMDb export; unreliable Media.content_rating never leaks)
     assert results[0]["matched"] is True
     assert results[0]["imdbId"] == "tt0816692"
     assert results[0]["tmdbId"] == 157336
     assert results[0]["rating"] == 8.7
     assert results[0]["votes"] == 2100000
     assert results[0]["isAdult"] is False
-    assert results[0]["certification"] == "PG-13"
+    assert results[0]["certification"] is None
     assert results[0]["sources"]["rating"] == "imdb_local"
-    assert results[0]["sources"]["certification"] == "local_media_cache"
 
     # Item 1: Adult Movie matched by title+year in IMDb
     assert results[1]["matched"] is True
@@ -887,3 +886,116 @@ async def test_meta_rate_limit_per_key(api_client, tmp_path, monkeypatch):
     r = await api_client.get("/api/meta/status", headers=headers)
     assert r.status_code == 429
     assert int(r.headers["Retry-After"]) >= 1
+
+
+async def test_kids_cert_safety_matrix_disambiguation_tmdbid_and_anime_synonyms(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    from app.services import meta_v2_v3_sync_service
+
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+
+    basics_gz = _write_gz_lines(
+        tmp_path / "title.basics.tsv.gz",
+        [
+            "tconst\ttitleType\tprimaryTitle\toriginalTitle\tisAdult\tstartYear\tendYear\truntimeMinutes\tgenres",
+            "tt0133093\tmovie\tThe Matrix\tThe Matrix\t0\t1999\t\\N\t136\tAction,Sci-Fi",
+            "tt0070379\tmovie\tMatrix\tMatrix\t0\t1973\t\\N\t90\tDrama",
+        ],
+    )
+    ratings_gz = _write_gz_lines(
+        tmp_path / "title.ratings.tsv.gz",
+        [
+            "tconst\taverageRating\tnumVotes",
+            "tt0133093\t8.7\t2000000",
+        ],
+    )
+    tmdb_movies_gz = _write_gz_lines(
+        tmp_path / "movie_ids.json.gz",
+        [
+            json.dumps({"id": 373223, "original_title": "Matrix", "popularity": 5.0, "adult": False}),
+            json.dumps({"id": 603, "original_title": "The Matrix", "popularity": 95.0, "adult": False}),
+        ],
+    )
+    akas_gz = _write_gz_lines(
+        tmp_path / "title.akas.tsv.gz",
+        [
+            "titleId\tordering\ttitle\tregion\tlanguage\ttypes\tattributes\tisOriginalTitle",
+            "tt0133093\t1\tMatrix\tFR\tfra\t\\N\t\\N\t0",
+        ],
+    )
+    meta_sync_service.import_imdb_basics_file(basics_gz)
+    meta_sync_service.import_imdb_ratings_file(ratings_gz)
+    meta_sync_service.import_imdb_akas_file(akas_gz)
+    meta_sync_service.import_tmdb_export_file(tmdb_movies_gz, media_type="movie")
+
+    # Seed unreliable Media.content_rating="TP" for Breaking Bad (must NEVER override/leak!)
+    async with db_factory() as db:
+        db.add(Media(
+            rating_key="m-matrix-polluted",
+            server_id=build_server_id("acc1"),
+            filter="all",
+            sort_order="default",
+            library_section_id="xtream",
+            title="The Matrix",
+            type="movie",
+            tmdb_id="603",
+            imdb_id="tt0133093",
+            content_rating="TP",
+            is_in_allowed_categories=True,
+            is_broken=False,
+        ))
+        await db.commit()
+
+    # Anime synonyms: title="Sousou no Frieren", synonym="Frieren"
+    anime_json = tmp_path / "anime.json"
+    anime_json.write_text(
+        json.dumps({
+            "data": [{
+                "title": "Sousou no Frieren",
+                "synonyms": ["Frieren", "Frieren: Beyond Journey's End"],
+                "type": "TV",
+                "episodes": 28,
+                "animeSeason": {"year": 2023},
+                "sources": [
+                    "https://myanimelist.net/anime/52991",
+                    "https://anilist.co/anime/154587",
+                ],
+            }]
+        }),
+        encoding="utf-8",
+    )
+    assert meta_v2_v3_sync_service.import_anime_offline_file(anime_json) == 1
+
+    headers = {"X-API-Key": API_KEY}
+    r = await api_client.post(
+        "/api/meta/lookup",
+        headers=headers,
+        json={
+            "items": [
+                # 1. "Matrix" 1999 must get tmdbId=603 (NOT 373223 from 1973!) and NOT "TP"
+                {"title": "Matrix", "year": 1999, "type": "movie"},
+                # 2. tmdbId=603 alone must resolve IMDb rating=8.7 and year=1999
+                {"tmdbId": 603, "type": "movie"},
+                # 3. "Frieren" must match "Sousou no Frieren" via anime_synonyms
+                {"title": "Frieren", "year": 2023, "type": "show"},
+            ]
+        },
+    )
+    assert r.status_code == 200
+    res = r.json()["results"]
+
+    assert res[0]["imdbId"] == "tt0133093"
+    assert res[0]["tmdbId"] == 603
+    assert res[0]["certification"] is None  # never polluted "TP"
+
+    assert res[1]["matched"] is True
+    assert res[1]["imdbId"] == "tt0133093"
+    assert res[1]["rating"] == 8.7
+    assert res[1]["year"] == 1999
+
+    assert res[2]["malId"] == 52991
+    assert res[2]["anilistId"] == 154587
+    assert res[2]["sources"]["malId"] == "anime_offline"

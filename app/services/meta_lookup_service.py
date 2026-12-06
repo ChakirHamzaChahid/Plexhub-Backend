@@ -10,10 +10,8 @@ import asyncio
 import sqlite3
 from typing import Any, Optional
 
-from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.models.database import Media
 from app.services.meta_local_db import normalize_meta_title, open_meta_connection
 
 _MOVIE_IMDB_TYPES = ("movie", "tvMovie", "short", "video")
@@ -481,41 +479,12 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
         conn.close()
 
 
-async def batch_lookup(db: AsyncSession, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    """Resolve a batch of items against `meta_local.db` and `ai_tmdb_cache`."""
+async def batch_lookup(db: AsyncSession | None, items: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Resolve a batch of items against `meta_local.db` (zero plexhub.db locks)."""
+    _ = db
     if not items:
         return []
-
-    results = await asyncio.to_thread(_lookup_batch_sync, items)
-
-    # Best-effort cross-ID/isAdult enrichment from `media` table (no external calls).
-    # NEVER copy `Media.content_rating` into `certification` — Xtream/legacy rows
-    # often carry unreliable "TP"/"18" values that could unblock adult content for kids.
-    tmdb_strs = sorted({str(r["tmdbId"]) for r in results if isinstance(r.get("tmdbId"), int)})
-    if tmdb_strs:
-        cached_rows = (
-            await db.execute(
-                select(Media).where(
-                    Media.tmdb_id.in_(tmdb_strs),
-                    Media.imdb_id.isnot(None),
-                )
-            )
-        ).scalars().all()
-        by_tid = {str(c.tmdb_id): c for c in cached_rows if c.tmdb_id}
-        for r in results:
-            tid = r.get("tmdbId")
-            c = by_tid.get(str(tid)) if isinstance(tid, int) else None
-            if c is None:
-                continue
-            if not r.get("imdbId") and c.imdb_id:
-                r["imdbId"] = c.imdb_id
-                r["sources"]["imdbId"] = "local_media_cache"
-                r["matched"] = True
-            if r.get("isAdult") is None and c.is_adult is not None:
-                r["isAdult"] = bool(c.is_adult)
-                r["sources"]["isAdult"] = "local_media_cache"
-
-    return results
+    return await asyncio.to_thread(_lookup_batch_sync, items)
 
 
 def _get_series_episodes_sync(imdb_id: str) -> list[dict[str, Any]]:

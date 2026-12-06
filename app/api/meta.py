@@ -225,11 +225,10 @@ async def get_consolidated_media_detail(
 @router.post("/lookup", response_model=MetaLookupResponse)
 async def lookup_metadata_batch(
     payload: MetaLookupRequest,
-    db: AsyncSession = Depends(get_db),
 ):
-    """Batch local metadata lookup (IMDb dumps + TMDb exports + local cache)."""
+    """Batch local metadata lookup (IMDb dumps + TMDb exports + anime + TVmaze)."""
     raw_items = [it.model_dump() for it in payload.items]
-    results = await meta_lookup_service.batch_lookup(db, raw_items)
+    results = await meta_lookup_service.batch_lookup(None, raw_items)
     return MetaLookupResponse(results=[MetaLookupItemOut(**r) for r in results])
 
 

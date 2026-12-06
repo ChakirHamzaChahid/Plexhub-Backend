@@ -312,7 +312,7 @@ async def resolve_consolidated_media(
         "tvmaze": _capped("tvmaze", meta_proxy_service.proxy_tvmaze(tvmaze_id=res_tvmaze))
         if res_tvmaze is not None and media_type in (None, "show") else _none(),
         "jikan": _capped("jikan", meta_proxy_service.proxy_jikan(mal_id=res_mal))
-        if res_mal is not None else _none(),
+        if settings.META_JIKAN_ENABLED and res_mal is not None else _none(),
         "anilist": _capped("anilist", meta_proxy_service.proxy_anilist(anilist_id=res_anilist))
         if res_anilist is not None else _none(),
     }

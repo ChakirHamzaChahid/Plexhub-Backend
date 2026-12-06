@@ -314,7 +314,6 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                 media_type=media_type,
             )
             # Fallback 1: IMDb primary_title (e.g. Death Note where original_title='Desu nôto')
-            tmdb_from_primary_fallback = False
             if tmdb_row is None and tmdb_id is None and imdb_row is not None:
                 prim_norm = normalize_meta_title(imdb_row["primary_title"])
                 if prim_norm and prim_norm != tmdb_norm:
@@ -324,8 +323,6 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         norm_title=prim_norm,
                         media_type=media_type,
                     )
-                    if tmdb_row is not None:
-                        tmdb_from_primary_fallback = True
 
             # Check tmdb_details early so a tmdbId-only lookup can also resolve imdb_id
             # and back-fill IMDb rating/votes/year/localizedTitle!
@@ -518,10 +515,10 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     sources["anidbId"] = "anime_offline"
                 # Fallback for tmdbId: Japanese anime in tmdb_exports often have a CJK
                 # original_title (e.g. 'ワンピース', '進撃の巨人') whose ASCII norm_title is
-                # empty. Bridge via raw CJK synonyms stored in anime_synonyms. Also prefer
-                # a CJK anime match over a generic ASCII primary_title fallback (e.g.
-                # One Piece 1999 'ワンピース' -> 37854 instead of Netflix live-action 111110).
-                if (res_tmdb is None or tmdb_from_primary_fallback) and tmdb_id is None:
+                # empty. Bridge via raw CJK synonyms stored in anime_synonyms only when
+                # no ASCII match was already found (avoids overriding Death Note 13916
+                # with the 2015 live-action drama 63648).
+                if res_tmdb is None and tmdb_id is None:
                     try:
                         anime_syns = [
                             r["norm_title"]
@@ -532,12 +529,7 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         ]
                     except sqlite3.OperationalError:
                         anime_syns = []
-                    # When overriding a primary_title fallback, only trust non-ASCII/CJK native titles
-                    # so we don't replace a valid ASCII match with an unrelated English synonym.
-                    if tmdb_from_primary_fallback:
-                        cands = [s for s in anime_syns if not s.isascii()]
-                    else:
-                        cands = ([anime_row["title"]] if anime_row["title"] else []) + anime_syns
+                    cands = ([anime_row["title"]] if anime_row["title"] else []) + anime_syns
                     if cands:
                         tmdb_anime_row = _lookup_tmdb_by_orig_titles(
                             conn, orig_titles=cands, media_type=media_type,

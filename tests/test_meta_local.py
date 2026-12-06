@@ -536,6 +536,7 @@ async def test_consolidated_anime_and_tvmaze(
     monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
     monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
     monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "META_JIKAN_ENABLED", True)
 
     anime_json = tmp_path / "anime.json"
     anime_json.write_text(
@@ -1103,6 +1104,7 @@ async def test_detail_does_not_wait_for_a_hanging_jikan(db_factory, tmp_path, mo
 
     monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
     monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "META_JIKAN_ENABLED", True)
     monkeypatch.setattr(settings, "META_DETAIL_PROVIDER_TIMEOUT_S", 0.5)
     anime_json = tmp_path / "anime.json"
     anime_json.write_text(json.dumps({"data": [{
@@ -1131,6 +1133,7 @@ async def test_jikan_timeout_is_short_and_not_retried(tmp_path, monkeypatch, res
     from app.services.meta_proxy_service import MetaProxyError
 
     monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_JIKAN_ENABLED", True)
     monkeypatch.setattr(meta_proxy_service, "_jikan_down_until", 0.0)
     route = respx_mock.get("https://api.jikan.moe/v4/anime/1").mock(
         side_effect=httpx.ReadTimeout("slow")
@@ -1281,3 +1284,21 @@ async def test_match_method_distinguishes_aka_fallback(
     assert res[0]["imdbId"] == "tt0111161" and res[0]["matchMethod"] == "aka_year"
     assert res[1]["imdbId"] == "tt0111161" and res[1]["matchMethod"] == "aka"
     assert res[2]["imdbId"] == "tt0111161" and res[2]["matchMethod"] == "title_year"
+
+
+async def test_jikan_disabled_by_default_returns_503(
+    api_client, db_factory, tmp_path, monkeypatch, respx_mock,
+):
+    """Jikan proxy is disabled by default (META_JIKAN_ENABLED=false) and fails fast with 503."""
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "META_JIKAN_ENABLED", False)
+
+    route = respx_mock.get("https://api.jikan.moe/v4/anime/52991").respond(200, json={"data": {}})
+    r = await api_client.get(
+        "/api/meta/proxy/jikan/52991",
+        headers={"X-API-Key": API_KEY},
+    )
+    assert r.status_code == 503
+    assert route.call_count == 0

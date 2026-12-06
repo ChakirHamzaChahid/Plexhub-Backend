@@ -259,6 +259,8 @@ _jikan_down_until = 0.0
 
 
 async def proxy_jikan(*, mal_id: int) -> dict[str, Any]:
+    if not settings.META_JIKAN_ENABLED:
+        raise MetaProxyError(503, "Jikan proxy is disabled (META_JIKAN_ENABLED=false)")
     cache_key = str(mal_id)
     cached = await asyncio.to_thread(_cache_get, "jikan", cache_key)
     if cached is not None:

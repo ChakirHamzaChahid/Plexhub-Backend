@@ -385,6 +385,11 @@ class Settings:
     # Per-provider budget (seconds) of GET /api/meta/detail for cached proxies
     # (OMDb, TVDB, Fanart, TVmaze, Jikan, AniList), run concurrently.
     META_DETAIL_PROVIDER_TIMEOUT_S: float = _safe_float("META_DETAIL_PROVIDER_TIMEOUT_S", 4.0)
+    # Jikan (MyAnimeList unofficial API) is often unreachable/rate-limited and adds
+    # multi-second latency for marginal value when AniList is already enabled.
+    META_JIKAN_ENABLED: bool = (
+        os.getenv("META_JIKAN_ENABLED", "false").strip().lower() in ("1", "true", "yes", "on")
+    )
     # Backend v3 (Anime offline DB, TVmaze full index, TVDB/OMDb/Fanart cached proxies)
     META_ANIME_SYNC_INTERVAL_HOURS: int = _safe_int("META_ANIME_SYNC_INTERVAL_HOURS", 168)
     META_TVMAZE_SYNC_INTERVAL_HOURS: int = _safe_int("META_TVMAZE_SYNC_INTERVAL_HOURS", 168)

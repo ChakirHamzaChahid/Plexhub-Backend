@@ -185,7 +185,7 @@ Utilisé pour récupérer **l'ensemble des informations consolidées d'un média
 > `overview` suit la priorité : **TMDb** (si non vide) → **TVDB** → **OMDb** → **TVmaze** → **AniList** → **Jikan/MAL**.  
 > `matchMethod` (même sémantique que pour `/lookup`) figure en tête de la réponse.
 
-**Latence bornée** : les fournisseurs externes (OMDb, TVDB, Fanart.tv, TVmaze, Jikan, AniList) sont interrogés **en parallèle**, chacun avec un budget de `META_DETAIL_PROVIDER_TIMEOUT_S` secondes (4 s par défaut). Un fournisseur lent ou en panne est simplement absent de la réponse (ses notes/synopsis manquent) au lieu de bloquer l'écran. Jikan a en plus un timeout court (6 s, sans nouvelle tentative sur timeout) et une mise en pause de 60 s après un timeout. Un second appel (cache chaud) complète généralement la fiche.
+**Latence bornée** : les fournisseurs externes (OMDb, TVDB, Fanart.tv, TVmaze, AniList) sont interrogés **en parallèle**, chacun avec un budget de `META_DETAIL_PROVIDER_TIMEOUT_S` secondes (4 s par défaut). Un fournisseur lent ou en panne est simplement absent de la réponse (ses notes/synopsis manquent) au lieu de bloquer l'écran. **Jikan (MyAnimeList)** est **désactivé par défaut** (`META_JIKAN_ENABLED=false`, retourne `503` sur `/proxy/jikan/{malId}` et n'est pas interrogé par `/detail` — AniList couvre déjà les animes sans latence). Un second appel (cache chaud) complète généralement la fiche.
 
 **Garde anime** : si la fiche TMDb récupérée a des genres sans « Animation »/« Anime », les IDs MAL/AniList/Kitsu/AniDB déduits de l'anime-offline-database sont retirés et Jikan/AniList ne sont pas appelés (les IDs envoyés explicitement par le client sont conservés).
 

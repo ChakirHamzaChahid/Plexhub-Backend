@@ -210,25 +210,34 @@ def _lookup_anime_row(
     if row is not None:
         return row
 
-    # Fallback: match against anime_synonyms (English / localized / short titles)
+    # Fallback: anime_synonyms (English / localized / short titles). Synonyms
+    # are short and generic ("DUNE", "MONSTER"), so they only count with a
+    # year that agrees (+/-1): a synonym alone never makes a title an anime.
+    if year is None:
+        return None
     try:
-        if year is not None:
-            row = conn.execute(
-                "SELECT a.* FROM anime_synonyms s "
-                "JOIN anime_entries a ON a.id = s.anime_id "
-                "WHERE s.norm_title = ? AND a.year BETWEEN ? AND ? LIMIT 1",
-                (norm_title, year - 1, year + 1),
-            ).fetchone()
-            if row is not None:
-                return row
         return conn.execute(
             "SELECT a.* FROM anime_synonyms s "
             "JOIN anime_entries a ON a.id = s.anime_id "
-            "WHERE s.norm_title = ? LIMIT 1",
-            (norm_title,),
+            "WHERE s.norm_title = ? AND a.year BETWEEN ? AND ? LIMIT 1",
+            (norm_title, year - 1, year + 1),
         ).fetchone()
     except sqlite3.OperationalError:
         return None
+
+
+_ANIME_GENRE_TOKENS = ("animation", "anime")
+
+
+def genres_rule_out_anime(*genre_values: Optional[str]) -> bool:
+    """True when at least one (TMDb) genre list is known and none of them says
+    Animation/Anime: the title is live action, so anime cross-IDs found by
+    title would be a false match (e.g. "Dune" 2021 vs "Suna no Wakusei")."""
+    known = [g for g in genre_values if isinstance(g, str) and g.strip()]
+    if not known:
+        return False
+    joined = " ".join(known).lower()
+    return not any(tok in joined for tok in _ANIME_GENRE_TOKENS)
 
 
 def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
@@ -420,13 +429,18 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                         res_title = tvmaze_row["name"]
                         sources["title"] = "tvmaze"
 
-            # Backend v3: anime-offline-database (check user title, then IMDb title)
-            anime_row = _lookup_anime_row(
+            # Backend v3: anime-offline-database (check user title, then IMDb title).
+            # Skipped when TMDb genres say the title is live action. Only TMDb:
+            # it tags anime "Animation" reliably, TVmaze often does not.
+            anime_ruled_out = genres_rule_out_anime(
+                detail_row["genres"] if detail_row is not None else None,
+            )
+            anime_row = None if anime_ruled_out else _lookup_anime_row(
                 conn,
                 norm_title=norm_title or tmdb_norm,
                 year=res_year or year,
             )
-            if anime_row is None and imdb_row is not None:
+            if anime_row is None and not anime_ruled_out and imdb_row is not None:
                 alt_norm = normalize_meta_title(imdb_row["original_title"] or imdb_row["primary_title"])
                 if alt_norm and alt_norm != (norm_title or tmdb_norm):
                     anime_row = _lookup_anime_row(
@@ -450,9 +464,18 @@ def _lookup_batch_sync(items: list[dict[str, Any]]) -> list[dict[str, Any]]:
                     sources["anidbId"] = "anime_offline"
 
             matched = any(r is not None for r in (imdb_row, tmdb_row, detail_row, tvmaze_row, anime_row))
+            if not matched:
+                match_method = None
+            elif imdb_id or tmdb_id:
+                match_method = "id"
+            elif year is not None:
+                match_method = "title_year"
+            else:
+                match_method = "title"
             out.append({
                 "index": idx,
                 "matched": matched,
+                "matchMethod": match_method,
                 "imdbId": res_imdb or imdb_id,
                 "tmdbId": res_tmdb or tmdb_id,
                 "tvdbId": tvdb_id,

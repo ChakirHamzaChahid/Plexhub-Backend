@@ -264,64 +264,67 @@ async def resolve_consolidated_media(
             res_tmdb = tmdb_detail.get("tmdb_id") or res_tmdb
             res_imdb = res_imdb or tmdb_detail.get("imdb_id")
 
-    # 2. Optional cached proxies (OMDb, TVDB, Fanart.tv)
-    omdb_data: dict[str, Any] = {}
-    if settings.OMDB_API_KEY and (res_imdb or res_title):
-        try:
-            omdb_resp = await meta_proxy_service.proxy_omdb(
-                imdb_id=res_imdb, title=None if res_imdb else res_title, year=res_year,
-            )
-            if isinstance(omdb_resp.get("data"), dict) and omdb_resp["data"].get("Response") != "False":
-                omdb_data = omdb_resp["data"]
-        except Exception:
-            pass
+    # 1b. Anime cross-IDs found by title are dropped when TMDb genres say the
+    # title is live action ("Dune" 2021 must not inherit "Suna no Wakusei").
+    if (
+        tmdb_detail
+        and (sources.get("malId") == "anime_offline" or sources.get("anilistId") == "anime_offline")
+        and meta_lookup_service.genres_rule_out_anime(tmdb_detail.get("genres"))
+    ):
+        base = {**base, "kitsuId": None, "anidbId": None}
+        if sources.get("malId") == "anime_offline":
+            res_mal = mal_id
+        if sources.get("anilistId") == "anime_offline":
+            res_anilist = anilist_id
+        for key in ("malId", "anilistId", "kitsuId", "anidbId"):
+            if sources.get(key) == "anime_offline":
+                sources.pop(key, None)
 
-    tvdb_data: dict[str, Any] = {}
-    if settings.THETVDB_API_KEY and res_tvdb is not None and media_type in ("movie", "show"):
-        try:
-            tvdb_resp = await meta_proxy_service.proxy_tvdb(media_type=media_type, tvdb_id=res_tvdb)
-            raw_tvdb = tvdb_resp.get("data")
-            if isinstance(raw_tvdb, dict):
-                tvdb_data = raw_tvdb.get("data") if isinstance(raw_tvdb.get("data"), dict) else raw_tvdb
-        except Exception:
-            pass
+    # 2. Optional cached proxies (OMDb, TVDB, Fanart.tv, TVmaze, Jikan, AniList),
+    # run concurrently, each capped by META_DETAIL_PROVIDER_TIMEOUT_S: a slow or
+    # dead upstream (Jikan) costs at most that budget instead of blocking the
+    # whole fiche. A provider that times out is simply left out of this answer.
+    budget = max(0.5, float(settings.META_DETAIL_PROVIDER_TIMEOUT_S))
 
-    fanart_data: dict[str, Any] = {}
+    async def _capped(name: str, coro: Any) -> dict[str, Any]:
+        try:
+            resp = await asyncio.wait_for(coro, timeout=budget)
+        except asyncio.TimeoutError:
+            logger.info("meta detail: provider %s exceeded %.1fs budget, skipped", name, budget)
+            return {}
+        except Exception:
+            return {}
+        data = resp.get("data") if isinstance(resp, dict) else None
+        return data if isinstance(data, dict) else {}
+
+    async def _none() -> dict[str, Any]:
+        return {}
+
     fanart_id = str(res_tmdb) if (media_type == "movie" and res_tmdb) else (str(res_tvdb) if (media_type == "show" and res_tvdb) else None)
-    if settings.FANART_API_KEY and fanart_id and media_type in ("movie", "show"):
-        try:
-            fa_resp = await meta_proxy_service.proxy_fanart(media_type=media_type, media_id=fanart_id)
-            if isinstance(fa_resp.get("data"), dict):
-                fanart_data = fa_resp["data"]
-        except Exception:
-            pass
+    tasks = {
+        "omdb": _capped("omdb", meta_proxy_service.proxy_omdb(
+            imdb_id=res_imdb, title=None if res_imdb else res_title, year=res_year,
+        )) if settings.OMDB_API_KEY and (res_imdb or res_title) else _none(),
+        "tvdb": _capped("tvdb", meta_proxy_service.proxy_tvdb(media_type=media_type, tvdb_id=res_tvdb))
+        if settings.THETVDB_API_KEY and res_tvdb is not None and media_type in ("movie", "show") else _none(),
+        "fanart": _capped("fanart", meta_proxy_service.proxy_fanart(media_type=media_type, media_id=fanart_id))
+        if settings.FANART_API_KEY and fanart_id and media_type in ("movie", "show") else _none(),
+        "tvmaze": _capped("tvmaze", meta_proxy_service.proxy_tvmaze(tvmaze_id=res_tvmaze))
+        if res_tvmaze is not None and media_type in (None, "show") else _none(),
+        "jikan": _capped("jikan", meta_proxy_service.proxy_jikan(mal_id=res_mal))
+        if res_mal is not None else _none(),
+        "anilist": _capped("anilist", meta_proxy_service.proxy_anilist(anilist_id=res_anilist))
+        if res_anilist is not None else _none(),
+    }
+    results = dict(zip(tasks.keys(), await asyncio.gather(*tasks.values())))
 
-    tvmaze_data: dict[str, Any] = {}
-    if res_tvmaze is not None and media_type in (None, "show"):
-        try:
-            tm_resp = await meta_proxy_service.proxy_tvmaze(tvmaze_id=res_tvmaze)
-            if isinstance(tm_resp.get("data"), dict):
-                tvmaze_data = tm_resp["data"]
-        except Exception:
-            pass
-
-    jikan_data: dict[str, Any] = {}
-    if res_mal is not None:
-        try:
-            jk_resp = await meta_proxy_service.proxy_jikan(mal_id=res_mal)
-            if isinstance(jk_resp.get("data"), dict):
-                jikan_data = jk_resp["data"]
-        except Exception:
-            pass
-
-    anilist_data: dict[str, Any] = {}
-    if res_anilist is not None:
-        try:
-            al_resp = await meta_proxy_service.proxy_anilist(anilist_id=res_anilist)
-            if isinstance(al_resp.get("data"), dict):
-                anilist_data = al_resp["data"]
-        except Exception:
-            pass
+    omdb_data: dict[str, Any] = results["omdb"] if results["omdb"].get("Response") != "False" else {}
+    raw_tvdb = results["tvdb"]
+    tvdb_data: dict[str, Any] = raw_tvdb.get("data") if isinstance(raw_tvdb.get("data"), dict) else raw_tvdb
+    fanart_data: dict[str, Any] = results["fanart"]
+    tvmaze_data: dict[str, Any] = results["tvmaze"]
+    jikan_data: dict[str, Any] = results["jikan"]
+    anilist_data: dict[str, Any] = results["anilist"]
 
     # 3. Collect ALL ratings
     ratings: dict[str, Any] = {}
@@ -462,6 +465,7 @@ async def resolve_consolidated_media(
         runtime_min = tvmaze_data["averageRuntime"]
 
     return {
+        "matchMethod": base.get("matchMethod"),
         "matched": bool(base.get("matched") or tmdb_detail or omdb_data or tvdb_data or tvmaze_data or jikan_data or anilist_data),
         "type": media_type,
         "ids": {

@@ -382,6 +382,9 @@ class Settings:
     # Backend v2 (TMDb library details & FR/US certifications)
     META_TMDB_DETAIL_BATCH_SIZE: int = _safe_int("META_TMDB_DETAIL_BATCH_SIZE", 2000)
     META_TMDB_DETAIL_TTL_DAYS: int = _safe_int("META_TMDB_DETAIL_TTL_DAYS", 30)
+    # Per-provider budget (seconds) of GET /api/meta/detail for cached proxies
+    # (OMDb, TVDB, Fanart, TVmaze, Jikan, AniList), run concurrently.
+    META_DETAIL_PROVIDER_TIMEOUT_S: float = _safe_float("META_DETAIL_PROVIDER_TIMEOUT_S", 4.0)
     # Backend v3 (Anime offline DB, TVmaze full index, TVDB/OMDb/Fanart cached proxies)
     META_ANIME_SYNC_INTERVAL_HOURS: int = _safe_int("META_ANIME_SYNC_INTERVAL_HOURS", 168)
     META_TVMAZE_SYNC_INTERVAL_HOURS: int = _safe_int("META_TVMAZE_SYNC_INTERVAL_HOURS", 168)

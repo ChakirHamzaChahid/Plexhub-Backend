@@ -999,3 +999,147 @@ async def test_kids_cert_safety_matrix_disambiguation_tmdbid_and_anime_synonyms(
     assert res[2]["malId"] == 52991
     assert res[2]["anilistId"] == 154587
     assert res[2]["sources"]["malId"] == "anime_offline"
+
+
+# ── Review 2eaa7f4: anime false positives, Jikan latency, matchMethod ───────
+
+
+def _seed_tmdb_detail(media_type: str, tmdb_id: int, title: str, year: int, genres: str) -> None:
+    conn = open_meta_connection()
+    try:
+        conn.execute(
+            "INSERT OR REPLACE INTO tmdb_details (media_type, tmdb_id, imdb_id, title, "
+            "original_title, release_year, genres, adult, fetched_at) "
+            "VALUES (?, ?, NULL, ?, ?, ?, ?, 0, 1)",
+            (media_type, tmdb_id, title, title, year, genres),
+        )
+        conn.commit()
+    finally:
+        conn.close()
+
+
+def _seed_dune_anime(tmp_path: Path, year: int = 2021) -> None:
+    from app.services import meta_v2_v3_sync_service
+
+    anime_json = tmp_path / "anime-dune.json"
+    anime_json.write_text(
+        json.dumps({"data": [{
+            "title": "Suna no Wakusei",
+            "synonyms": ["Dune"],
+            "type": "TV",
+            "animeSeason": {"year": year},
+            "sources": ["https://myanimelist.net/anime/36173", "https://anilist.co/anime/102452"],
+        }]}),
+        encoding="utf-8",
+    )
+    assert meta_v2_v3_sync_service.import_anime_offline_file(anime_json) == 1
+
+
+async def test_live_action_title_never_gets_anime_ids_from_synonyms(
+    api_client, db_factory, tmp_path, monkeypatch,
+):
+    monkeypatch.setattr(db_module, "async_session_factory", db_factory)
+    monkeypatch.setattr(settings, "AI_API_KEY", API_KEY)
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    _seed_dune_anime(tmp_path)
+    tmdb_gz = _write_gz_lines(
+        tmp_path / "movie_ids.json.gz",
+        [json.dumps({"id": 438631, "original_title": "Dune", "popularity": 90.0, "adult": False})],
+    )
+    meta_sync_service.import_tmdb_export_file(tmdb_gz, media_type="movie")
+    _seed_tmdb_detail("movie", 438631, "Dune", 2021, "Science-Fiction, Aventure")
+
+    r = await api_client.post(
+        "/api/meta/lookup",
+        headers={"X-API-Key": API_KEY},
+        json={"items": [
+            {"title": "Dune", "year": 2021, "type": "movie"},   # TMDb genres: live action
+            {"title": "Dune", "type": "show"},                    # no year: synonym never counts
+            {"tmdbId": 438631, "type": "movie"},
+        ]},
+    )
+    assert r.status_code == 200
+    res = r.json()["results"]
+    for item in res:
+        assert item["malId"] is None and item["anilistId"] is None
+        assert "malId" not in item["sources"]
+    assert res[0]["matchMethod"] == "title_year"
+    assert res[2]["matchMethod"] == "id"
+
+
+async def test_detail_drops_anime_ids_when_fetched_tmdb_genres_are_live_action(
+    db_factory, tmp_path, monkeypatch,
+):
+    from app.services import meta_consolidator_service, meta_proxy_service
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "k")
+    monkeypatch.setattr(settings, "OMDB_API_KEY", "")
+    _seed_dune_anime(tmp_path)
+
+    async def fake_fetch(**kwargs):
+        return {"tmdb_id": 438631, "imdb_id": "tt1160419", "genres": "Science-Fiction, Aventure",
+                "release_year": 2021, "title": "Dune"}
+
+    async def must_not_call(**kwargs):
+        raise AssertionError("anime proxy must not be called for a live-action title")
+
+    monkeypatch.setattr(meta_consolidator_service, "_fetch_and_cache_tmdb_detail", fake_fetch)
+    monkeypatch.setattr(meta_proxy_service, "proxy_jikan", must_not_call)
+    monkeypatch.setattr(meta_proxy_service, "proxy_anilist", must_not_call)
+
+    async with db_factory() as db:
+        body = await meta_consolidator_service.resolve_consolidated_media(
+            db, title="Dune", year=2021, media_type="movie",
+        )
+    assert body["ids"]["malId"] is None
+    assert body["ids"]["anilistId"] is None
+    assert body["ids"]["kitsuId"] is None
+    assert "mal" not in body["ratings"] and "anilist" not in body["ratings"]
+
+
+async def test_detail_does_not_wait_for_a_hanging_jikan(db_factory, tmp_path, monkeypatch):
+    from app.services import meta_consolidator_service, meta_proxy_service, meta_v2_v3_sync_service
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(settings, "TMDB_API_KEY", "")
+    monkeypatch.setattr(settings, "META_DETAIL_PROVIDER_TIMEOUT_S", 0.5)
+    anime_json = tmp_path / "anime.json"
+    anime_json.write_text(json.dumps({"data": [{
+        "title": "Sousou no Frieren", "type": "TV", "animeSeason": {"year": 2023},
+        "sources": ["https://myanimelist.net/anime/52991"],
+    }]}), encoding="utf-8")
+    assert meta_v2_v3_sync_service.import_anime_offline_file(anime_json) == 1
+
+    async def hanging_jikan(**kwargs):
+        await asyncio.sleep(30)
+
+    monkeypatch.setattr(meta_proxy_service, "proxy_jikan", hanging_jikan)
+    loop = asyncio.get_running_loop()
+    t0 = loop.time()
+    async with db_factory() as db:
+        body = await meta_consolidator_service.resolve_consolidated_media(
+            db, title="Sousou no Frieren", year=2023, media_type="show",
+        )
+    assert loop.time() - t0 < 3.0
+    assert body["ids"]["malId"] == 52991
+    assert "mal" not in body["ratings"]
+
+
+async def test_jikan_timeout_is_short_and_not_retried(tmp_path, monkeypatch, respx_mock):
+    from app.services import meta_proxy_service
+    from app.services.meta_proxy_service import MetaProxyError
+
+    monkeypatch.setattr(settings, "DATA_DIR", tmp_path)
+    monkeypatch.setattr(meta_proxy_service, "_jikan_down_until", 0.0)
+    route = respx_mock.get("https://api.jikan.moe/v4/anime/1").mock(
+        side_effect=httpx.ReadTimeout("slow")
+    )
+    with pytest.raises(MetaProxyError):
+        await meta_proxy_service.proxy_jikan(mal_id=1)
+    assert route.call_count == 1
+    # Cooldown: the next call fails fast without touching the network.
+    with pytest.raises(MetaProxyError):
+        await meta_proxy_service.proxy_jikan(mal_id=1)
+    assert route.call_count == 1
+    monkeypatch.setattr(meta_proxy_service, "_jikan_down_until", 0.0)

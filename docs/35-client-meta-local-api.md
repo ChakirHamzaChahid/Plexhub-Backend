@@ -65,6 +65,7 @@ Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"sh
     {
       "index": 0,
       "matched": true,
+      "matchMethod": "id",
       "imdbId": "tt0816692",
       "tmdbId": 157336,
       "tvdbId": null,
@@ -103,6 +104,8 @@ Contraintes : `items` entre `1` et `500` éléments ; `type` = `"movie"` ou `"sh
 - **`results[i]`** correspond 1-pour-1 à **`items[i]`** (`index == i`).
 - **Protection profil Enfant** : si `isAdult == true`, bloquer/masquer sur les profils Enfant dès l'import (sans attendre le scraping TMDb individuel). Utiliser aussi `certFr` / `certUs` si disponibles.
 - **Note affichée** : `rating` contient la note IMDb (ou repli TMDb/TVmaze si IMDb absent) ; `tmdbRating` contient la note TMDb quand la fiche TMDb locale est présente.
+- **`matchMethod`** (nouveau, `null` si `matched == false`) indique la fiabilité de la correspondance : `"id"` (un `imdbId`/`tmdbId` a été envoyé), `"title_year"` (titre + année), `"title"` (titre seul, le moins sûr). PlexHubTV peut ignorer les IDs/notes d'un résultat `"title"` pour les titres ambigus. Champ additif : un client qui l'ignore reste compatible.
+- **IDs anime (`malId`, `anilistId`, `kitsuId`, `anidbId`)** : ils ne sont rattachés que si le titre est un anime plausible. Les synonymes de l'anime-offline-database ne sont essayés **qu'avec une année** (±1 an) ; et si la fiche TMDb locale a des genres sans « Animation »/« Anime », aucun ID anime n'est renvoyé (ex. *Dune* 2021 ne reçoit plus les IDs de *Suna no Wakusei*).
 
 ---
 
@@ -179,7 +182,12 @@ Utilisé pour récupérer **l'ensemble des informations consolidées d'un média
 ```
 
 > Les clés de `ratings` ne sont présentes que lorsque le fournisseur correspondant a retourné une note.  
-> `overview` suit la priorité : **TMDb** (si non vide) → **TVDB** → **OMDb** → **TVmaze** → **AniList** → **Jikan/MAL**.
+> `overview` suit la priorité : **TMDb** (si non vide) → **TVDB** → **OMDb** → **TVmaze** → **AniList** → **Jikan/MAL**.  
+> `matchMethod` (même sémantique que pour `/lookup`) figure en tête de la réponse.
+
+**Latence bornée** : les fournisseurs externes (OMDb, TVDB, Fanart.tv, TVmaze, Jikan, AniList) sont interrogés **en parallèle**, chacun avec un budget de `META_DETAIL_PROVIDER_TIMEOUT_S` secondes (4 s par défaut). Un fournisseur lent ou en panne est simplement absent de la réponse (ses notes/synopsis manquent) au lieu de bloquer l'écran. Jikan a en plus un timeout court (6 s, sans nouvelle tentative sur timeout) et une mise en pause de 60 s après un timeout. Un second appel (cache chaud) complète généralement la fiche.
+
+**Garde anime** : si la fiche TMDb récupérée a des genres sans « Animation »/« Anime », les IDs MAL/AniList/Kitsu/AniDB déduits de l'anime-offline-database sont retirés et Jikan/AniList ne sont pas appelés (les IDs envoyés explicitement par le client sont conservés).
 
 ---
 

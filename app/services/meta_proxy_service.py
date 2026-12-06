@@ -7,6 +7,7 @@ logged or returned in error messages.
 from __future__ import annotations
 
 import asyncio
+import time
 import json
 import logging
 import re
@@ -251,33 +252,40 @@ async def proxy_tvmaze(*, tvmaze_id: int) -> dict[str, Any]:
     return {"cached": False, "provider": "tvmaze", "data": data}
 
 
+_JIKAN_TIMEOUT_S = 6.0
+# After a timeout, skip Jikan for this long instead of waiting on it again.
+_JIKAN_COOLDOWN_S = 60.0
+_jikan_down_until = 0.0
+
+
 async def proxy_jikan(*, mal_id: int) -> dict[str, Any]:
     cache_key = str(mal_id)
     cached = await asyncio.to_thread(_cache_get, "jikan", cache_key)
     if cached is not None:
         return {"cached": True, "provider": "jikan", "data": cached}
 
+    global _jikan_down_until
+    if time.monotonic() < _jikan_down_until:
+        raise MetaProxyError(502, "Jikan temporarily skipped after a timeout")
+
     payload = None
-    last_exc: Optional[Exception] = None
     try:
-        async with httpx.AsyncClient(timeout=25.0) as client:
+        # Short timeout and no retry on timeout: a dead Jikan must cost seconds,
+        # not ~50 s. One quick retry only for an explicit 429/5xx answer.
+        async with httpx.AsyncClient(timeout=_JIKAN_TIMEOUT_S) as client:
             for attempt in range(2):
-                try:
-                    resp = await client.get(f"https://api.jikan.moe/v4/anime/{mal_id}")
-                    if resp.status_code in (429, 502, 503, 504) and attempt == 0:
-                        await asyncio.sleep(1.5)
-                        continue
-                    resp.raise_for_status()
-                    payload = resp.json()
-                    break
-                except httpx.TimeoutException as exc:
-                    last_exc = exc
-                    if attempt == 0:
-                        await asyncio.sleep(1.0)
-                        continue
-                    raise
+                resp = await client.get(f"https://api.jikan.moe/v4/anime/{mal_id}")
+                if resp.status_code in (429, 502, 503, 504) and attempt == 0:
+                    await asyncio.sleep(1.0)
+                    continue
+                resp.raise_for_status()
+                payload = resp.json()
+                break
+    except httpx.TimeoutException:
+        _jikan_down_until = time.monotonic() + _JIKAN_COOLDOWN_S
+        raise MetaProxyError(502, "Jikan HTTP error: timeout") from None
     except httpx.HTTPError as exc:
-        raise MetaProxyError(502, f"Jikan HTTP error: {type(last_exc or exc).__name__}") from None
+        raise MetaProxyError(502, f"Jikan HTTP error: {type(exc).__name__}") from None
 
     data = payload.get("data") if isinstance(payload, dict) else None
     if not isinstance(data, dict):
